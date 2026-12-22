@@ -1503,6 +1503,18 @@ export default function VaultWorkspace() {
     });
   }, []);
 
+  const hasSplitNote = Boolean(splitNote);
+  const handleFindClose = useCallback(() => {
+    setFindOpen(false);
+    primaryEditorRef.current?.updateSearchHighlights(null);
+    splitEditorRef.current?.updateSearchHighlights(null);
+    const ed =
+      focusedPane === "split" && hasSplitNote
+        ? splitEditorRef.current
+        : primaryEditorRef.current;
+    ed?.focus();
+  }, [focusedPane, hasSplitNote]);
+
   // Global Keyboard Shortcuts
   useEffect(() => {
     if (phase !== "ready") return;
@@ -1555,8 +1567,12 @@ export default function VaultWorkspace() {
       }
       if (mod && !e.shiftKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
-        setFindShowReplace(false);
-        setFindOpen(true);
+        if (findOpen) {
+          handleFindClose();
+        } else {
+          setFindShowReplace(false);
+          setFindOpen(true);
+        }
         return;
       }
       if (mod && e.key.toLowerCase() === "h") {
@@ -1596,6 +1612,8 @@ export default function VaultWorkspace() {
     cycleMarkdownPreview,
     activeNote?.language,
     cursorStats.line,
+    findOpen,
+    handleFindClose,
   ]);
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
@@ -1737,13 +1755,6 @@ export default function VaultWorkspace() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [focusedPane, splitNoteId]
   );
-
-  const handleFindClose = () => {
-    setFindOpen(false);
-    primaryEditorRef.current?.updateSearchHighlights(null);
-    splitEditorRef.current?.updateSearchHighlights(null);
-    getFocusedEditor()?.focus();
-  };
 
   // ==========================================
   // Render: Checking / Locked Screen
