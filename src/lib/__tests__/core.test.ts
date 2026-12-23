@@ -29,7 +29,19 @@ import {
   validateUsername,
   verifyAuthKey,
 } from "@/lib/auth";
-import { getDb, resetDbClientForTests } from "@/lib/db";
+import {
+  MAX_ACTIVITY_ENTRIES,
+  getDb,
+  insertActivityAndPrune,
+  resetDbClientForTests,
+} from "@/lib/db";
+import {
+  buildActivityDiffSummary,
+  buildCreatedPreview,
+  collapseDiffContext,
+  computeLineDiff,
+  normalizeActivityPayload,
+} from "@/lib/diff";
 import { checkRateLimit, clearRateLimit } from "@/lib/rateLimit";
 import {
   createEncryptedBackupJson,
@@ -342,5 +354,122 @@ describe("Turso / libSQL Schema & Server Auth", () => {
       expect(restored.notes[0].pinned).toBe(true);
       expect(restored.folders).toEqual(["EmptyFolder", "Work"]);
     }
+  });
+
+  it("computes exact and large-rewrite line diffs and builds activity summaries", () => {
+    const identical = computeLineDiff("a\nb", "a\nb");
+    expect(identical.addedCount).toBe(0);
+    expect(identical.removedCount).toBe(0);
+    expect(identical.approximate).toBe(false);
+
+    const exact = computeLineDiff("one\ntwo\nthree\nfour\nfive", "one\ntwo\nTHREE\nfour\nfive\nsix");
+    expect(exact.approximate).toBe(false);
+    expect(exact.addedCount).toBe(2);
+    expect(exact.removedCount).toBe(1);
+
+    const collapsed = collapseDiffContext(
+      computeLineDiff(
+        Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n"),
+        Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n") + "\nnew line"
+      ).lines,
+      2
+    );
+    expect(collapsed[0]).toEqual({ kind: "gap", count: 18 });
+    expect(collapsed.some((c) => c.kind === "line" && c.line.type === "added" && c.line.text === "new line")).toBe(true);
+
+    const summary = buildActivityDiffSummary("alpha\nbeta", "alpha\nbeta\n\n  \ngamma\ndelta");
+    expect(summary.addedCount).toBe(4);
+    expect(summary.removedCount).toBe(0);
+    expect(summary.addedLines).toEqual(["gamma", "delta"]);
+    expect(summary.truncated).toBe(false);
+
+    const longLines = Array.from({ length: 12 }, (_, i) => `entry-${i + 1} ${"x".repeat(200)}`).join("\n");
+    const created = buildCreatedPreview(longLines, 5, 40);
+    expect(created.addedLines).toHaveLength(5);
+    expect(created.addedLines[0].length).toBeLessThanOrEqual(40);
+    expect(created.truncated).toBe(true);
+
+    // Large rewrite triggers linear fallback without crashing or stalling
+    const bigOld = Array.from({ length: 700 }, (_, i) => `old-${i}`).join("\n");
+    const bigNew = Array.from({ length: 700 }, (_, i) => `new-${i}`).join("\n");
+    const approx = computeLineDiff(bigOld, bigNew);
+    expect(approx.approximate).toBe(true);
+    expect(approx.addedCount).toBe(700);
+    expect(approx.removedCount).toBe(700);
+
+    expect(
+      normalizeActivityPayload({
+        action: "edited",
+        noteId: "n-1",
+        noteTitle: "notes.txt",
+        noteFolder: "Work",
+        addedLines: ["hello"],
+        addedCount: 1,
+        removedCount: 0,
+      })
+    ).toMatchObject({
+      action: "edited",
+      noteId: "n-1",
+      noteTitle: "notes.txt",
+      noteFolder: "Work",
+      addedLines: ["hello"],
+    });
+    expect(normalizeActivityPayload({ action: "bogus", noteId: "n-1" })).toBeNull();
+  });
+
+  it("stores encrypted activity_log entries, prunes beyond limit, survives note delete, and cascades on user delete", async () => {
+    const db = await getDb();
+    const now = Date.now();
+    const { salt, verifier } = hashAuthKey("activity-auth-key-123");
+
+    await db.execute({
+      sql: `INSERT INTO users (id, username, kdf_salt, auth_salt, auth_verifier, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      args: ["u-act", "charlie", generateSaltBase64(), salt, verifier, now, now],
+    });
+    await db.execute({
+      sql: `INSERT INTO notes (id, user_id, encrypted_meta, encrypted_content, version, size_bytes, created_at, updated_at, deleted_at)
+            VALUES (?, ?, ?, ?, 1, 10, ?, ?, NULL)`,
+      args: ["n-act-1", "u-act", "meta-cipher", "content-cipher", now, now],
+    });
+
+    // Insert MAX_ACTIVITY_ENTRIES + 5 rows
+    for (let i = 0; i < MAX_ACTIVITY_ENTRIES + 5; i++) {
+      await insertActivityAndPrune(db, {
+        userId: "u-act",
+        noteId: "n-act-1",
+        encryptedPayload: `payload-${i}`,
+        createdAt: now + i,
+      });
+    }
+
+    const countRes = await db.execute({
+      sql: `SELECT COUNT(*) AS cnt, MAX(created_at) AS max_ts FROM activity_log WHERE user_id = ?`,
+      args: ["u-act"],
+    });
+    expect(Number(countRes.rows[0].cnt)).toBe(MAX_ACTIVITY_ENTRIES);
+    expect(Number(countRes.rows[0].max_ts)).toBe(now + MAX_ACTIVITY_ENTRIES + 4);
+
+    // Deleting a note preserves activity history
+    await db.execute({
+      sql: `DELETE FROM notes WHERE id = ?`,
+      args: ["n-act-1"],
+    });
+    const afterNoteDelete = await db.execute({
+      sql: `SELECT COUNT(*) AS cnt FROM activity_log WHERE user_id = ?`,
+      args: ["u-act"],
+    });
+    expect(Number(afterNoteDelete.rows[0].cnt)).toBe(MAX_ACTIVITY_ENTRIES);
+
+    // Deleting the user cascades and removes all activity history
+    await db.execute({
+      sql: `DELETE FROM users WHERE id = ?`,
+      args: ["u-act"],
+    });
+    const afterUserDelete = await db.execute({
+      sql: `SELECT COUNT(*) AS cnt FROM activity_log WHERE user_id = ?`,
+      args: ["u-act"],
+    });
+    expect(Number(afterUserDelete.rows[0].cnt)).toBe(0);
   });
 });

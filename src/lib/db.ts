@@ -1,6 +1,9 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createClient, type Client } from "@libsql/client";
+
+export const MAX_ACTIVITY_ENTRIES = 200;
 
 let cachedClient: Client | null = null;
 let schemaInitPromise: Promise<void> | null = null;
@@ -91,6 +94,14 @@ const SCHEMA_STATEMENTS = [
     reset_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_rate_limits_reset ON rate_limits(reset_at)`,
+  `CREATE TABLE IF NOT EXISTS activity_log (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    note_id TEXT DEFAULT NULL,
+    encrypted_payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_activity_user_created ON activity_log(user_id, created_at DESC)`,
 ];
 
 async function runMigrations(client: Client): Promise<void> {
@@ -120,6 +131,39 @@ export async function getDb(): Promise<Client> {
   }
   await schemaInitPromise;
   return client;
+}
+
+export async function insertActivityAndPrune(
+  executor: { execute: Client["execute"] },
+  params: {
+    userId: string;
+    noteId: string | null;
+    encryptedPayload: string;
+    createdAt: number;
+  }
+): Promise<void> {
+  await executor.execute({
+    sql: `INSERT INTO activity_log (id, user_id, note_id, encrypted_payload, created_at)
+          VALUES (?, ?, ?, ?, ?)`,
+    args: [
+      crypto.randomUUID(),
+      params.userId,
+      params.noteId,
+      params.encryptedPayload,
+      params.createdAt,
+    ],
+  });
+
+  await executor.execute({
+    sql: `DELETE FROM activity_log
+          WHERE user_id = ? AND id NOT IN (
+            SELECT id FROM activity_log
+            WHERE user_id = ?
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?
+          )`,
+    args: [params.userId, params.userId, MAX_ACTIVITY_ENTRIES],
+  });
 }
 
 /**

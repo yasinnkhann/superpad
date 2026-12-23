@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { metric } from "@vercel/functions";
-import { getDb, getDbBackend } from "@/lib/db";
+import { MAX_ACTIVITY_ENTRIES, getDb, getDbBackend } from "@/lib/db";
 import {
   attachSessionCookie,
   createSession,
@@ -19,6 +19,11 @@ interface ReencryptedNoteItem {
   encryptedMeta: string;
   encryptedContent: string;
   sizeBytes: number;
+}
+
+interface ReencryptedActivityItem {
+  id: string;
+  encryptedPayload: string;
 }
 
 export async function POST(request: Request) {
@@ -45,12 +50,17 @@ export async function POST(request: Request) {
       newKdfSalt?: unknown;
       newAuthKey?: unknown;
       notes?: ReencryptedNoteItem[];
+      activities?: ReencryptedActivityItem[];
     };
 
     const currentAuthKey = validateBase64String(body.currentAuthKey, "currentAuthKey", 32, 128);
     const newKdfSalt = validateBase64String(body.newKdfSalt, "newKdfSalt", 16, 128);
     const newAuthKey = validateBase64String(body.newAuthKey, "newAuthKey", 32, 128);
     const reencryptedNotes = Array.isArray(body.notes) ? body.notes : [];
+    const hasActivitiesField = Array.isArray(body.activities);
+    const reencryptedActivities = hasActivitiesField
+      ? body.activities!.slice(0, MAX_ACTIVITY_ENTRIES)
+      : [];
 
     const db = await getDb();
     const userRes = await db.execute({
@@ -111,6 +121,42 @@ export async function POST(request: Request) {
                 FROM notes WHERE id = ? AND user_id = ?`,
           args: [crypto.randomUUID(), now, item.id, user.id],
         });
+      }
+
+      // Re-encrypt activity_log entries under the new key, or clear undecryptable old-key rows
+      if (!hasActivitiesField || reencryptedActivities.length === 0) {
+        await tx.execute({
+          sql: `DELETE FROM activity_log WHERE user_id = ?`,
+          args: [user.id],
+        });
+      } else {
+        const keepIds: string[] = [];
+        for (const item of reencryptedActivities) {
+          if (typeof item?.id !== "string" || !item.id) continue;
+          const encPayload = validateBase64String(
+            item.encryptedPayload,
+            "encryptedActivity",
+            16,
+            65536
+          );
+          await tx.execute({
+            sql: `UPDATE activity_log SET encrypted_payload = ? WHERE id = ? AND user_id = ?`,
+            args: [encPayload, item.id, user.id],
+          });
+          keepIds.push(item.id);
+        }
+        if (keepIds.length === 0) {
+          await tx.execute({
+            sql: `DELETE FROM activity_log WHERE user_id = ?`,
+            args: [user.id],
+          });
+        } else {
+          const placeholders = keepIds.map(() => "?").join(", ");
+          await tx.execute({
+            sql: `DELETE FROM activity_log WHERE user_id = ? AND id NOT IN (${placeholders})`,
+            args: [user.id, ...keepIds],
+          });
+        }
       }
 
       await tx.commit();

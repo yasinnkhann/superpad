@@ -63,6 +63,41 @@ export interface EncryptedRevisionDTO extends NoteRevisionSummary {
   encryptedContent: string;
 }
 
+export type ActivityAction =
+  | "created"
+  | "edited"
+  | "renamed"
+  | "moved"
+  | "trashed"
+  | "restored"
+  | "deleted";
+
+export interface ActivityPayload {
+  action: ActivityAction;
+  noteId: string;
+  noteTitle: string;
+  noteFolder: string;
+  previousTitle?: string;
+  previousFolder?: string;
+  version?: number;
+  addedLines?: string[];
+  addedCount?: number;
+  removedCount?: number;
+  truncated?: boolean;
+}
+
+export interface EncryptedActivityDTO {
+  id: string;
+  noteId: string | null;
+  encryptedPayload: string;
+  createdAt: number;
+}
+
+export interface ActivityEntry extends ActivityPayload {
+  id: string;
+  createdAt: number;
+}
+
 export interface EditorSettings {
   theme: ThemeMode;
   fontSize: number;

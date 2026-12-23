@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { metric } from "@vercel/functions";
-import { getDb, getDbBackend } from "@/lib/db";
+import { getDb, getDbBackend, insertActivityAndPrune } from "@/lib/db";
 import { getAuthenticatedUser, validateBase64String } from "@/lib/auth";
 import type { EncryptedNoteDTO } from "@/types/vault";
 
@@ -67,6 +67,7 @@ export async function PUT(
     const body = (await request.json()) as {
       encryptedMeta?: unknown;
       encryptedContent?: unknown;
+      encryptedActivity?: unknown;
       sizeBytes?: unknown;
       expectedVersion?: unknown;
       force?: boolean;
@@ -74,6 +75,10 @@ export async function PUT(
 
     const encryptedMeta = validateBase64String(body.encryptedMeta, "encryptedMeta", 16, 65536);
     const encryptedContent = validateBase64String(body.encryptedContent, "encryptedContent");
+    const encryptedActivity =
+      body.encryptedActivity != null && body.encryptedActivity !== ""
+        ? validateBase64String(body.encryptedActivity, "encryptedActivity", 16, 65536)
+        : null;
     const sizeBytes =
       typeof body.sizeBytes === "number" && body.sizeBytes >= 0
         ? Math.round(body.sizeBytes)
@@ -150,6 +155,15 @@ export async function PUT(
         args: [id, user.id, id, user.id, MAX_REVISIONS_PER_NOTE],
       });
 
+      if (encryptedActivity) {
+        await insertActivityAndPrune(tx, {
+          userId: user.id,
+          noteId: id,
+          encryptedPayload: encryptedActivity,
+          createdAt: now,
+        });
+      }
+
       await tx.commit();
 
       const updated: EncryptedNoteDTO = {
@@ -194,39 +208,65 @@ export async function PATCH(
     }
 
     const { id } = await context.params;
-    const body = (await request.json().catch(() => ({}))) as { action?: string };
+    const body = (await request.json().catch(() => ({}))) as {
+      action?: string;
+      encryptedActivity?: unknown;
+    };
     if (body.action !== "restore") {
       return NextResponse.json({ error: "Unsupported action" }, { status: 400 });
     }
+    const encryptedActivity =
+      body.encryptedActivity != null && body.encryptedActivity !== ""
+        ? validateBase64String(body.encryptedActivity, "encryptedActivity", 16, 65536)
+        : null;
 
     const db = await getDb();
     const now = Date.now();
-    const res = await db.execute({
-      sql: `UPDATE notes SET deleted_at = NULL, updated_at = ? WHERE id = ? AND user_id = ?`,
-      args: [now, id, user.id],
-    });
+    const tx = await db.transaction("write");
+    let fetchedRow: Record<string, unknown> | null = null;
+    try {
+      const res = await tx.execute({
+        sql: `UPDATE notes SET deleted_at = NULL, updated_at = ? WHERE id = ? AND user_id = ?`,
+        args: [now, id, user.id],
+      });
 
-    if (res.rowsAffected === 0) {
-      return NextResponse.json({ error: "Note not found" }, { status: 404 });
+      if (res.rowsAffected === 0) {
+        await tx.rollback();
+        return NextResponse.json({ error: "Note not found" }, { status: 404 });
+      }
+
+      const fetched = await tx.execute({
+        sql: `SELECT id, encrypted_meta, encrypted_content, version, size_bytes, created_at, updated_at, deleted_at
+              FROM notes WHERE id = ? AND user_id = ? LIMIT 1`,
+        args: [id, user.id],
+      });
+      fetchedRow = fetched.rows[0] ? (fetched.rows[0] as unknown as Record<string, unknown>) : null;
+
+      if (encryptedActivity) {
+        await insertActivityAndPrune(tx, {
+          userId: user.id,
+          noteId: id,
+          encryptedPayload: encryptedActivity,
+          createdAt: now,
+        });
+      }
+
+      await tx.commit();
+    } catch (err) {
+      await tx.rollback();
+      throw err;
     }
-
-    const fetched = await db.execute({
-      sql: `SELECT id, encrypted_meta, encrypted_content, version, size_bytes, created_at, updated_at, deleted_at
-            FROM notes WHERE id = ? AND user_id = ? LIMIT 1`,
-      args: [id, user.id],
-    });
 
     metric("superpad.notes.restore", 1, { outcome: "success", backend });
     return NextResponse.json({
       success: true,
-      note: fetched.rows[0]
-        ? mapNoteRow(fetched.rows[0] as unknown as Record<string, unknown>)
-        : null,
+      note: fetchedRow ? mapNoteRow(fetchedRow) : null,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Failed to restore note";
+    const status = message.includes("Invalid") || message.includes("exceeds") ? 400 : 500;
     metric("superpad.notes.restore", 1, { outcome: "error", backend });
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json({ error: message }, { status });
   } finally {
     metric("superpad.notes.restore.duration_ms", performance.now() - startedAt, { backend });
   }
@@ -248,37 +288,77 @@ export async function DELETE(
     const { id } = await context.params;
     const url = new URL(request.url);
     const permanent = url.searchParams.get("permanent") === "1";
+    const body = (await request.json().catch(() => ({}))) as {
+      encryptedActivity?: unknown;
+    };
+    const encryptedActivity =
+      body.encryptedActivity != null && body.encryptedActivity !== ""
+        ? validateBase64String(body.encryptedActivity, "encryptedActivity", 16, 65536)
+        : null;
 
     const db = await getDb();
+    const now = Date.now();
 
     if (permanent) {
-      const res = await db.execute({
-        sql: `DELETE FROM notes WHERE id = ? AND user_id = ?`,
-        args: [id, user.id],
-      });
-      if (res.rowsAffected === 0) {
-        return NextResponse.json({ error: "Note not found" }, { status: 404 });
+      const tx = await db.transaction("write");
+      try {
+        const res = await tx.execute({
+          sql: `DELETE FROM notes WHERE id = ? AND user_id = ?`,
+          args: [id, user.id],
+        });
+        if (res.rowsAffected === 0) {
+          await tx.rollback();
+          return NextResponse.json({ error: "Note not found" }, { status: 404 });
+        }
+        if (encryptedActivity) {
+          await insertActivityAndPrune(tx, {
+            userId: user.id,
+            noteId: id,
+            encryptedPayload: encryptedActivity,
+            createdAt: now,
+          });
+        }
+        await tx.commit();
+      } catch (err) {
+        await tx.rollback();
+        throw err;
       }
       metric("superpad.notes.delete", 1, { outcome: "permanent", backend });
       return NextResponse.json({ success: true, permanent: true });
     }
 
-    const now = Date.now();
-    const res = await db.execute({
-      sql: `UPDATE notes SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
-      args: [now, now, id, user.id],
-    });
+    const tx = await db.transaction("write");
+    try {
+      const res = await tx.execute({
+        sql: `UPDATE notes SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
+        args: [now, now, id, user.id],
+      });
 
-    if (res.rowsAffected === 0) {
-      return NextResponse.json({ error: "Note not found" }, { status: 404 });
+      if (res.rowsAffected === 0) {
+        await tx.rollback();
+        return NextResponse.json({ error: "Note not found" }, { status: 404 });
+      }
+      if (encryptedActivity) {
+        await insertActivityAndPrune(tx, {
+          userId: user.id,
+          noteId: id,
+          encryptedPayload: encryptedActivity,
+          createdAt: now,
+        });
+      }
+      await tx.commit();
+    } catch (err) {
+      await tx.rollback();
+      throw err;
     }
 
     metric("superpad.notes.delete", 1, { outcome: "trashed", backend });
     return NextResponse.json({ success: true, permanent: false, deletedAt: now });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Failed to delete note";
+    const status = message.includes("Invalid") || message.includes("exceeds") ? 400 : 500;
     metric("superpad.notes.delete", 1, { outcome: "error", backend });
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json({ error: message }, { status });
   } finally {
     metric("superpad.notes.delete.duration_ms", performance.now() - startedAt, { backend });
   }

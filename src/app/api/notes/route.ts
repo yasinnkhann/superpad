@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { metric } from "@vercel/functions";
-import { getDb, getDbBackend } from "@/lib/db";
+import { getDb, getDbBackend, insertActivityAndPrune } from "@/lib/db";
 import { getAuthenticatedUser, validateBase64String } from "@/lib/auth";
 import type { EncryptedNoteDTO } from "@/types/vault";
 
@@ -84,6 +84,7 @@ export async function POST(request: Request) {
       id?: unknown;
       encryptedMeta?: unknown;
       encryptedContent?: unknown;
+      encryptedActivity?: unknown;
       sizeBytes?: unknown;
     };
 
@@ -93,6 +94,10 @@ export async function POST(request: Request) {
         : crypto.randomUUID();
     const encryptedMeta = validateBase64String(body.encryptedMeta, "encryptedMeta", 16, 65536);
     const encryptedContent = validateBase64String(body.encryptedContent, "encryptedContent");
+    const encryptedActivity =
+      body.encryptedActivity != null && body.encryptedActivity !== ""
+        ? validateBase64String(body.encryptedActivity, "encryptedActivity", 16, 65536)
+        : null;
     const sizeBytes =
       typeof body.sizeBytes === "number" && body.sizeBytes >= 0
         ? Math.round(body.sizeBytes)
@@ -113,6 +118,14 @@ export async function POST(request: Request) {
               VALUES (?, ?, ?, 1, ?, ?, ?, ?)`,
         args: [crypto.randomUUID(), noteId, user.id, encryptedMeta, encryptedContent, sizeBytes, now],
       });
+      if (encryptedActivity) {
+        await insertActivityAndPrune(tx, {
+          userId: user.id,
+          noteId,
+          encryptedPayload: encryptedActivity,
+          createdAt: now,
+        });
+      }
       await tx.commit();
     } catch (err) {
       await tx.rollback();

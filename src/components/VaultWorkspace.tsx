@@ -34,9 +34,11 @@ import {
   X,
 } from "lucide-react";
 import {
+  ActivityPayload,
   AuthUser,
   DEFAULT_SETTINGS,
   EditorSettings,
+  EncryptedActivityDTO,
   EncryptedNoteDTO,
   LANGUAGE_EXTENSIONS,
   LANGUAGE_LABELS,
@@ -51,14 +53,17 @@ import {
 import {
   clearCachedUserKey,
   decryptNoteDTO,
+  decryptWithKey,
   deriveUserKeys,
   encryptNotePayload,
+  encryptWithKey,
   generateSaltBase64,
   getCachedUserKey,
   getStoredSettings,
   saveCachedUserKey,
   saveStoredSettings,
 } from "@/lib/crypto";
+import { buildActivityDiffSummary, buildCreatedPreview } from "@/lib/diff";
 import {
   clearInMemoryKey,
   getInMemoryKey,
@@ -89,7 +94,7 @@ import CodeEditor, {
 import FileSidebar, { NOTE_DRAG_MIME } from "@/components/FileSidebar";
 import FindReplaceBar from "@/components/FindReplaceBar";
 import ScannerModal from "@/components/ScannerModal";
-import HistoryDrawer from "@/components/HistoryDrawer";
+import HistoryDrawer, { type HistoryDrawerTab } from "@/components/HistoryDrawer";
 import SettingsModal from "@/components/SettingsModal";
 import CommandPalette, { PaletteCommand } from "@/components/CommandPalette";
 import MarkdownPreview from "@/components/MarkdownPreview";
@@ -195,6 +200,7 @@ export default function VaultWorkspace() {
   const [backupOpen, setBackupOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyInitialTab, setHistoryInitialTab] = useState<HistoryDrawerTab>("activity");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const [goToLineOpen, setGoToLineOpen] = useState(false);
@@ -218,6 +224,8 @@ export default function VaultWorkspace() {
   const lastActivityAtRef = useRef<number>(Date.now());
   const notesRef = useRef<NoteRecord[]>(notes);
   notesRef.current = notes;
+  const savedSnapshotsRef = useRef<Map<string, string>>(savedSnapshots);
+  savedSnapshotsRef.current = savedSnapshots;
   const dirtyNoteIdsRef = useRef<Set<string>>(new Set());
 
   const showToast = useCallback(
@@ -281,6 +289,22 @@ export default function VaultWorkspace() {
     for (const n of notes) map.set(n.id, n);
     return map;
   }, [notes]);
+
+  const trashedNoteIds = useMemo(
+    () => new Set(trashedNotes.map((n) => n.id)),
+    [trashedNotes]
+  );
+
+  const encryptActivitySafe = useCallback(
+    async (payload: ActivityPayload, key: CryptoKey): Promise<string | undefined> => {
+      try {
+        return await encryptWithKey(JSON.stringify(payload), key);
+      } catch {
+        return undefined;
+      }
+    },
+    []
+  );
 
   const activeNote = activeNoteId ? notesById.get(activeNoteId) ?? null : null;
   const splitNote = splitNoteId ? notesById.get(splitNoteId) ?? null : null;
@@ -684,11 +708,74 @@ export default function VaultWorkspace() {
           target.content,
           encryptionKey
         );
+
+        let encryptedActivity: string | undefined;
+        const prevSnapRaw = savedSnapshotsRef.current.get(noteId);
+        if (prevSnapRaw) {
+          try {
+            const prevSnap = JSON.parse(prevSnapRaw) as Partial<NoteRecord>;
+            const prevContent = typeof prevSnap.content === "string" ? prevSnap.content : "";
+            const prevTitle = typeof prevSnap.title === "string" ? prevSnap.title : target.title;
+            const prevFolder = typeof prevSnap.folder === "string" ? prevSnap.folder : target.folder;
+            const contentChanged = prevContent !== target.content;
+            const titleChanged = prevTitle !== target.title;
+            const folderChanged = prevFolder !== target.folder;
+
+            if (contentChanged) {
+              const summary = buildActivityDiffSummary(prevContent, target.content);
+              encryptedActivity = await encryptActivitySafe(
+                {
+                  action: "edited",
+                  noteId,
+                  noteTitle: target.title,
+                  noteFolder: target.folder,
+                  ...(titleChanged ? { previousTitle: prevTitle } : {}),
+                  ...(folderChanged ? { previousFolder: prevFolder } : {}),
+                  version: target.version + 1,
+                  addedLines: summary.addedLines,
+                  addedCount: summary.addedCount,
+                  removedCount: summary.removedCount,
+                  truncated: summary.truncated,
+                },
+                encryptionKey
+              );
+            } else if (titleChanged) {
+              encryptedActivity = await encryptActivitySafe(
+                {
+                  action: "renamed",
+                  noteId,
+                  noteTitle: target.title,
+                  noteFolder: target.folder,
+                  previousTitle: prevTitle,
+                  ...(folderChanged ? { previousFolder: prevFolder } : {}),
+                  version: target.version + 1,
+                },
+                encryptionKey
+              );
+            } else if (folderChanged) {
+              encryptedActivity = await encryptActivitySafe(
+                {
+                  action: "moved",
+                  noteId,
+                  noteTitle: target.title,
+                  noteFolder: target.folder,
+                  previousFolder: prevFolder,
+                  version: target.version + 1,
+                },
+                encryptionKey
+              );
+            }
+          } catch {
+            // Skip activity payload if previous snapshot cannot be parsed
+          }
+        }
+
         const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             ...payload,
+            ...(encryptedActivity ? { encryptedActivity } : {}),
             expectedVersion: target.version,
             force: Boolean(opts?.force),
           }),
@@ -742,7 +829,7 @@ export default function VaultWorkspace() {
         });
       }
     },
-    [user, encryptionKey, notesById, serializedKey, settings.sessionTtlMinutes, showToast]
+    [user, encryptionKey, notesById, serializedKey, settings.sessionTtlMinutes, showToast, encryptActivitySafe]
   );
 
   // Create a brand new encrypted note directly in Turso
@@ -766,10 +853,32 @@ export default function VaultWorkspace() {
       const id = generateNoteId();
       try {
         const encrypted = await encryptNotePayload(meta, content, encryptionKey);
+        const preview = content.trim().length > 0 ? buildCreatedPreview(content) : null;
+        const encryptedActivity = await encryptActivitySafe(
+          {
+            action: "created",
+            noteId: id,
+            noteTitle: meta.title,
+            noteFolder: meta.folder,
+            version: 1,
+            ...(preview
+              ? {
+                  addedLines: preview.addedLines,
+                  addedCount: preview.addedCount,
+                  truncated: preview.truncated,
+                }
+              : {}),
+          },
+          encryptionKey
+        );
         const res = await fetch("/api/notes", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id, ...encrypted }),
+          body: JSON.stringify({
+            id,
+            ...encrypted,
+            ...(encryptedActivity ? { encryptedActivity } : {}),
+          }),
         });
         const data = await res.json();
         if (!res.ok || !data.note) {
@@ -799,17 +908,32 @@ export default function VaultWorkspace() {
         return null;
       }
     },
-    [encryptionKey, notes.length, showToast]
+    [encryptionKey, notes.length, showToast, encryptActivitySafe]
   );
 
   const handleRestoreNote = useCallback(
     async (noteId: string) => {
       if (!encryptionKey) return;
       try {
+        const trashedMatch = trashedNotes.find((n) => n.id === noteId);
+        const encryptedActivity = trashedMatch
+          ? await encryptActivitySafe(
+              {
+                action: "restored",
+                noteId,
+                noteTitle: trashedMatch.title,
+                noteFolder: trashedMatch.folder,
+              },
+              encryptionKey
+            )
+          : undefined;
         const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "restore" }),
+          body: JSON.stringify({
+            action: "restore",
+            ...(encryptedActivity ? { encryptedActivity } : {}),
+          }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Failed to restore note");
@@ -840,7 +964,7 @@ export default function VaultWorkspace() {
         showToast(err instanceof Error ? err.message : "Restore failed", "error");
       }
     },
-    [encryptionKey, trashedNotes, showToast]
+    [encryptionKey, trashedNotes, showToast, encryptActivitySafe]
   );
 
   const handleDeleteNote = async (noteId: string, forcePermanent = false) => {
@@ -855,7 +979,27 @@ export default function VaultWorkspace() {
       const url = permanent
         ? `/api/notes/${encodeURIComponent(noteId)}?permanent=1`
         : `/api/notes/${encodeURIComponent(noteId)}`;
-      const res = await fetch(url, { method: "DELETE" });
+      const encryptedActivity =
+        encryptionKey && (!permanent || !isEmpty)
+          ? await encryptActivitySafe(
+              {
+                action: permanent ? "deleted" : "trashed",
+                noteId,
+                noteTitle: target.title,
+                noteFolder: target.folder,
+              },
+              encryptionKey
+            )
+          : undefined;
+      const res = await fetch(url, {
+        method: "DELETE",
+        ...(encryptedActivity
+          ? {
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ encryptedActivity }),
+            }
+          : {}),
+      });
       if (!res.ok) throw new Error("Failed to delete note");
       const data = await res.json().catch(() => ({}));
       void deleteEncryptedDraft(noteId);
@@ -901,8 +1045,25 @@ export default function VaultWorkspace() {
       return;
     }
     try {
+      const encryptedActivity = encryptionKey
+        ? await encryptActivitySafe(
+            {
+              action: "deleted",
+              noteId,
+              noteTitle: target.title,
+              noteFolder: target.folder,
+            },
+            encryptionKey
+          )
+        : undefined;
       const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}?permanent=1`, {
         method: "DELETE",
+        ...(encryptedActivity
+          ? {
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ encryptedActivity }),
+            }
+          : {}),
       });
       if (!res.ok) throw new Error("Failed to delete note");
       setTrashedNotes((prev) => prev.filter((n) => n.id !== noteId));
@@ -1445,6 +1606,26 @@ export default function VaultWorkspace() {
       })
     );
 
+    // Re-encrypt activity_log entries too so master password rotation preserves history
+    const reencryptedActivities: { id: string; encryptedPayload: string }[] = [];
+    if (encryptionKey) {
+      const actRes = await fetch("/api/activity", { cache: "no-store" });
+      if (!actRes.ok) {
+        throw new Error("Could not load activity history for re-encryption.");
+      }
+      const actData = (await actRes.json()) as { entries?: EncryptedActivityDTO[] };
+      const rawEntries = Array.isArray(actData.entries) ? actData.entries : [];
+      for (const entry of rawEntries) {
+        try {
+          const plaintext = await decryptWithKey(entry.encryptedPayload, encryptionKey);
+          const reenc = await encryptWithKey(plaintext, nextDerived.encryptionKey);
+          reencryptedActivities.push({ id: entry.id, encryptedPayload: reenc });
+        } catch {
+          // Skip entries that cannot be decrypted with current key
+        }
+      }
+    }
+
     const res = await fetch("/api/auth/password", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1453,6 +1634,7 @@ export default function VaultWorkspace() {
         newKdfSalt,
         newAuthKey: nextDerived.authKey,
         notes: reencryptedNotes,
+        activities: reencryptedActivities,
       }),
     });
     const data = await res.json();
@@ -1685,12 +1867,25 @@ export default function VaultWorkspace() {
         run: () => setSidebarOpen((v) => !v),
       },
       {
-        id: "history",
-        label: "Time Machine (Revision History)",
-        hint: "Last 10 encrypted saves",
+        id: "activity",
+        label: "Recent Activity (History Tracker)",
+        hint: "See what was added or changed recently",
         icon: "history",
         run: () => {
-          if (focusedNote) setHistoryOpen(true);
+          setHistoryInitialTab("activity");
+          setHistoryOpen(true);
+        },
+      },
+      {
+        id: "history",
+        label: "Time Machine (Revision History)",
+        hint: "Last 10 encrypted saves with diffs",
+        icon: "history",
+        run: () => {
+          if (focusedNote) {
+            setHistoryInitialTab("note");
+            setHistoryOpen(true);
+          }
         },
       },
       {
@@ -2263,10 +2458,12 @@ export default function VaultWorkspace() {
 
           <button
             type="button"
-            onClick={() => setHistoryOpen(true)}
-            disabled={!focusedNote}
-            title="Encrypted Revision History (Last 10 Saves of Active Note)"
-            className="p-1.5 rounded-md text-[#8b949e] hover:bg-[#1e2530] hover:text-violet-300 transition-colors cursor-pointer disabled:opacity-30"
+            onClick={() => {
+              setHistoryInitialTab("activity");
+              setHistoryOpen(true);
+            }}
+            title="Recent Activity & Time Machine"
+            className="p-1.5 rounded-md text-[#8b949e] hover:bg-[#1e2530] hover:text-emerald-300 transition-colors cursor-pointer"
           >
             <History className="w-4 h-4" />
           </button>
@@ -2903,12 +3100,16 @@ export default function VaultWorkspace() {
         onClose={() => setScannerOpen(false)}
       />
 
-      {/* Per-Note Revision History Drawer */}
+      {/* Activity History & Per-Note Revision Drawer */}
       <HistoryDrawer
         open={historyOpen}
+        initialTab={historyInitialTab}
         noteId={focusedNote?.id ?? null}
         noteTitle={focusedNote?.title ?? ""}
+        notes={notes}
+        trashedNoteIds={trashedNoteIds}
         encryptionKey={encryptionKey}
+        onSelectNote={handleSelectNote}
         onRestoreIntoActive={(restoredContent) => {
           getFocusedEditor()?.replaceFullDocument(restoredContent);
           showToast("Restored revision into editor — press ⌘S to save", "info");
