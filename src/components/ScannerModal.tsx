@@ -1,6 +1,15 @@
 "use client";
 
-import { Fragment, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   CaseSensitive,
   Check,
@@ -25,19 +34,22 @@ interface ScannerModalProps {
 }
 
 const URL_SPLIT_REGEX = /(https?:\/\/[^\s)<>"]+)/g;
+const INITIAL_BATCH = 200;
+const FRAME_BATCH = 300;
+const AUTO_RENDER_CAP = 2500;
 
-function renderHighlightedText(text: string, terms: string[], caseSensitive: boolean) {
+function compileHighlightRegex(terms: string[], caseSensitive: boolean): RegExp | null {
   const cleanedTerms = Array.from(new Set(terms.filter(Boolean)));
-  const termRegex =
-    cleanedTerms.length > 0
-      ? new RegExp(
-          `(${cleanedTerms
-            .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-            .join("|")})`,
-          caseSensitive ? "g" : "gi"
-        )
-      : null;
+  if (cleanedTerms.length === 0) return null;
+  return new RegExp(
+    `(${cleanedTerms
+      .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("|")})`,
+    caseSensitive ? "g" : "gi"
+  );
+}
 
+function renderHighlightedText(text: string, termRegex: RegExp | null) {
   const highlightSegment = (segment: string, keyPrefix: string) => {
     if (!termRegex) return segment;
     const parts = segment.split(termRegex);
@@ -74,6 +86,74 @@ function renderHighlightedText(text: string, terms: string[], caseSensitive: boo
   });
 }
 
+interface ScannerMatchCardProps {
+  match: ScannerMatch;
+  index: number;
+  cardKey: string;
+  termRegex: RegExp | null;
+  isCopied: boolean;
+  onCopy: (key: string, text: string) => void;
+  onJump: (match: ScannerMatch) => void;
+}
+
+const ScannerMatchCard = memo(function ScannerMatchCard({
+  match,
+  index,
+  cardKey,
+  termRegex,
+  isCopied,
+  onCopy,
+  onJump,
+}: ScannerMatchCardProps) {
+  return (
+    <div className="rounded-lg bg-[#131820] border border-[#262e3a] hover:border-[#3c485a] p-3.5 transition-colors">
+      <div className="font-mono text-[13px] leading-relaxed text-[#e6edf3] whitespace-pre-wrap break-words">
+        {renderHighlightedText(match.content, termRegex)}
+      </div>
+
+      <div className="mt-3 pt-2.5 border-t border-[#1e2530] flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-[11px] font-mono text-[#8b949e]">
+          <span className="text-[#6e7681]">#{index + 1}</span>
+          <span className="px-1.5 py-0.5 rounded bg-[#1b222c] text-[#c9d1d9]">
+            {match.noteFolder ? `${match.noteFolder} / ` : ""}
+            {match.noteTitle}
+          </span>
+          <span>Ln {match.lineNumber}</span>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => onCopy(cardKey, match.content)}
+            className="px-2 py-1 rounded bg-[#1b222c] hover:bg-[#262f3f] text-[#c9d1d9] text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors"
+          >
+            {isCopied ? (
+              <>
+                <Check className="w-3 h-3 text-emerald-400" />
+                <span className="text-emerald-400">Copied</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3 h-3" />
+                <span>Copy</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onJump(match)}
+            className="px-2 py-1 rounded bg-[#1f6feb]/20 hover:bg-[#1f6feb]/35 text-sky-300 border border-[#1f6feb]/30 text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors"
+          >
+            <CornerDownRight className="w-3 h-3" />
+            <span>Jump to</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
+
 export default function ScannerModal({
   open,
   allNotes,
@@ -90,6 +170,7 @@ export default function ScannerModal({
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const allInputRef = useRef<HTMLInputElement | null>(null);
+  const resultsRef = useRef<HTMLDivElement | null>(null);
 
   const deferredAll = useDeferredValue(allInput);
   const deferredAny = useDeferredValue(anyInput);
@@ -124,11 +205,40 @@ export default function ScannerModal({
     caseSensitive,
   ]);
 
-  if (!open) return null;
+  const termRegex = useMemo(
+    () => compileHighlightRegex(highlightTerms, caseSensitive),
+    [highlightTerms, caseSensitive]
+  );
 
-  const hasCriteria = Boolean(allInput.trim() || anyInput.trim() || excludeInput.trim());
+  const [renderState, setRenderState] = useState<{
+    source: ScannerMatch[];
+    limit: number;
+    showAll: boolean;
+  }>({ source: matches, limit: INITIAL_BATCH, showAll: false });
 
-  const handleCopy = async (key: string, text: string) => {
+  useEffect(() => {
+    if (!open) return;
+    if (renderState.source !== matches) {
+      if (resultsRef.current) resultsRef.current.scrollTop = 0;
+      setRenderState({ source: matches, limit: INITIAL_BATCH, showAll: false });
+      return;
+    }
+    const target = renderState.showAll
+      ? matches.length
+      : Math.min(matches.length, AUTO_RENDER_CAP);
+    if (renderState.limit >= target) return;
+
+    const frameId = requestAnimationFrame(() => {
+      setRenderState((prev) =>
+        prev.source === matches
+          ? { ...prev, limit: Math.min(prev.limit + FRAME_BATCH, target) }
+          : prev
+      );
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [open, matches, renderState]);
+
+  const handleCopy = useCallback(async (key: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedKey(key);
@@ -136,7 +246,25 @@ export default function ScannerModal({
     } catch {
       // Ignore clipboard failures
     }
-  };
+  }, []);
+
+  const handleJump = useCallback(
+    (match: ScannerMatch) => {
+      onJumpToMatch(match);
+      onClose();
+    },
+    [onJumpToMatch, onClose]
+  );
+
+  if (!open) return null;
+
+  const hasCriteria = Boolean(allInput.trim() || anyInput.trim() || excludeInput.trim());
+  const effectiveLimit = renderState.source === matches ? renderState.limit : INITIAL_BATCH;
+  const effectiveShowAll = renderState.source === matches ? renderState.showAll : false;
+  const visibleMatches = matches.slice(0, effectiveLimit);
+  const autoTarget = effectiveShowAll
+    ? matches.length
+    : Math.min(matches.length, AUTO_RENDER_CAP);
 
   const handleExport = () => {
     if (matches.length === 0) return;
@@ -337,7 +465,7 @@ export default function ScannerModal({
         </div>
 
         {/* Results */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#0b0e14]">
+        <div ref={resultsRef} className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#0b0e14]">
           {!hasCriteria ? (
             <div className="h-full flex flex-col items-center justify-center text-center text-[#6e7681] space-y-2 py-12">
               <Search className="w-8 h-8 opacity-30" />
@@ -353,68 +481,45 @@ export default function ScannerModal({
               <p className="text-sm text-[#8b949e]">No matching entries found.</p>
             </div>
           ) : (
-            matches.slice(0, 250).map((match, idx) => {
+            visibleMatches.map((match, idx) => {
               const cardKey = `${match.noteId}-${match.startOffset}`;
-              const isCopied = copiedKey === cardKey;
               return (
-                <div
+                <ScannerMatchCard
                   key={cardKey}
-                  className="rounded-lg bg-[#131820] border border-[#262e3a] hover:border-[#3c485a] p-3.5 transition-colors"
-                >
-                  <div className="font-mono text-[13px] leading-relaxed text-[#e6edf3] whitespace-pre-wrap break-words">
-                    {renderHighlightedText(match.content, highlightTerms, caseSensitive)}
-                  </div>
-
-                  <div className="mt-3 pt-2.5 border-t border-[#1e2530] flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-[11px] font-mono text-[#8b949e]">
-                      <span className="text-[#6e7681]">#{idx + 1}</span>
-                      <span className="px-1.5 py-0.5 rounded bg-[#1b222c] text-[#c9d1d9]">
-                        {match.noteFolder ? `${match.noteFolder} / ` : ""}
-                        {match.noteTitle}
-                      </span>
-                      <span>Ln {match.lineNumber}</span>
-                    </div>
-
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => handleCopy(cardKey, match.content)}
-                        className="px-2 py-1 rounded bg-[#1b222c] hover:bg-[#262f3f] text-[#c9d1d9] text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors"
-                      >
-                        {isCopied ? (
-                          <>
-                            <Check className="w-3 h-3 text-emerald-400" />
-                            <span className="text-emerald-400">Copied</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3 h-3" />
-                            <span>Copy</span>
-                          </>
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onJumpToMatch(match);
-                          onClose();
-                        }}
-                        className="px-2 py-1 rounded bg-[#1f6feb]/20 hover:bg-[#1f6feb]/35 text-sky-300 border border-[#1f6feb]/30 text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors"
-                      >
-                        <CornerDownRight className="w-3 h-3" />
-                        <span>Jump to</span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
+                  match={match}
+                  index={idx}
+                  cardKey={cardKey}
+                  termRegex={termRegex}
+                  isCopied={copiedKey === cardKey}
+                  onCopy={handleCopy}
+                  onJump={handleJump}
+                />
               );
             })
           )}
-          {matches.length > 250 ? (
-            <p className="text-center text-xs text-[#6e7681] py-2">
-              Showing first 250 of {matches.length.toLocaleString()} matches. Narrow your query or save all matches to a new note.
+          {visibleMatches.length < autoTarget ? (
+            <p className="text-center text-xs text-[#6e7681] py-2 font-mono">
+              Loading matches ({visibleMatches.length.toLocaleString()} /{" "}
+              {matches.length.toLocaleString()})...
             </p>
+          ) : matches.length > visibleMatches.length ? (
+            <div className="flex items-center justify-center gap-3 py-2">
+              <span className="text-xs text-[#6e7681]">
+                Showing {visibleMatches.length.toLocaleString()} of{" "}
+                {matches.length.toLocaleString()} matches.
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setRenderState((prev) =>
+                    prev.source === matches ? { ...prev, showAll: true } : prev
+                  )
+                }
+                className="px-2.5 py-1 rounded-md text-xs bg-[#1b222c] hover:bg-[#262f3f] text-sky-300 border border-[#30363d] cursor-pointer transition-colors"
+              >
+                Show all {matches.length.toLocaleString()} matches
+              </button>
+            </div>
           ) : null}
         </div>
       </div>
