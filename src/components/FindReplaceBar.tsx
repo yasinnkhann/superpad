@@ -19,6 +19,7 @@ import type { SearchMatchSummary, SearchOptions } from "@/components/CodeEditor"
 interface FindReplaceBarProps {
   open: boolean;
   initialShowReplace?: boolean;
+  seedQuery?: { text: string; seq: number } | null;
   summary: SearchMatchSummary;
   canUndo?: boolean;
   canRedo?: boolean;
@@ -34,6 +35,7 @@ interface FindReplaceBarProps {
 export default function FindReplaceBar({
   open,
   initialShowReplace = false,
+  seedQuery = null,
   summary,
   canUndo = false,
   canRedo = false,
@@ -52,6 +54,14 @@ export default function FindReplaceBar({
   const [wholeWord, setWholeWord] = useState(false);
   const [useRegex, setUseRegex] = useState(false);
   const findInputRef = useRef<HTMLInputElement | null>(null);
+  const lastSeedSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (open && seedQuery && seedQuery.seq !== lastSeedSeqRef.current) {
+      lastSeedSeqRef.current = seedQuery.seq;
+      setQuery(seedQuery.text);
+    }
+  }, [open, seedQuery]);
 
   useEffect(() => {
     if (open) {

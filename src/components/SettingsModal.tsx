@@ -303,7 +303,7 @@ export default function SettingsModal({
 
             <form onSubmit={handlePasswordSubmit} className="space-y-2 pt-1">
               <label className="block text-xs text-[#c9d1d9]">
-                Change Master Password (re-encrypts all notes)
+                Change Master Password (re-encrypts notes, revisions &amp; history)
               </label>
               <input
                 type="password"

@@ -1,13 +1,11 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { metric } from "@vercel/functions";
-import { getDb, getDbBackend, insertActivityAndPrune } from "@/lib/db";
+import { MAX_REVISIONS_PER_NOTE, getDb, getDbBackend, insertActivityAndPrune } from "@/lib/db";
 import { getAuthenticatedUser, validateBase64String } from "@/lib/auth";
 import type { EncryptedNoteDTO } from "@/types/vault";
 
 export const dynamic = "force-dynamic";
-
-const MAX_REVISIONS_PER_NOTE = 10;
 
 function mapNoteRow(row: Record<string, unknown>): EncryptedNoteDTO {
   return {

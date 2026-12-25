@@ -40,6 +40,7 @@ import {
   EditorSettings,
   EncryptedActivityDTO,
   EncryptedNoteDTO,
+  EncryptedRevisionDTO,
   LANGUAGE_EXTENSIONS,
   LANGUAGE_LABELS,
   LanguageMode,
@@ -78,10 +79,12 @@ import {
 import {
   computeTextStats,
   createDateStamp,
+  deduplicateBlocks,
   deduplicateLines,
   formatBytes,
   formatJsonText,
   removeEmptyLines,
+  sortBlocks,
   sortLines,
   trimTrailingWhitespace,
 } from "@/lib/scanner";
@@ -192,6 +195,7 @@ export default function VaultWorkspace() {
   // Modals / Drawers / Menus
   const [findOpen, setFindOpen] = useState(false);
   const [findShowReplace, setFindShowReplace] = useState(false);
+  const [findSeedQuery, setFindSeedQuery] = useState<{ text: string; seq: number } | null>(null);
   const [findSummary, setFindSummary] = useState<SearchMatchSummary>({
     total: 0,
     currentIndex: 0,
@@ -312,9 +316,23 @@ export default function VaultWorkspace() {
   const getFocusedEditor = () =>
     focusedPane === "split" && splitNote ? splitEditorRef.current : primaryEditorRef.current;
 
+  const [statsContent, setStatsContent] = useState("");
+  const prevStatsNoteIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const id = focusedNote?.id ?? null;
+    const content = focusedNote?.content ?? "";
+    if (id !== prevStatsNoteIdRef.current || content.length <= 40_000) {
+      prevStatsNoteIdRef.current = id;
+      setStatsContent(content);
+      return;
+    }
+    const timer = setTimeout(() => setStatsContent(content), 250);
+    return () => clearTimeout(timer);
+  }, [focusedNote?.id, focusedNote?.content]);
+
   const activeStats = useMemo(
-    () => computeTextStats(focusedNote?.content ?? ""),
-    [focusedNote?.content]
+    () => computeTextStats(statsContent),
+    [statsContent]
   );
 
   const totalAccountBytes = useMemo(
@@ -1606,13 +1624,26 @@ export default function VaultWorkspace() {
       })
     );
 
-    // Re-encrypt activity_log entries too so master password rotation preserves history
+    // Re-encrypt activity_log entries and note_revisions too so master password rotation preserves history
     const reencryptedActivities: { id: string; encryptedPayload: string }[] = [];
+    const reencryptedRevisions: {
+      id: string;
+      encryptedMeta: string;
+      encryptedContent: string;
+    }[] = [];
+
     if (encryptionKey) {
-      const actRes = await fetch("/api/activity", { cache: "no-store" });
+      const [actRes, revRes] = await Promise.all([
+        fetch("/api/activity", { cache: "no-store" }),
+        fetch("/api/auth/password", { cache: "no-store" }),
+      ]);
       if (!actRes.ok) {
         throw new Error("Could not load activity history for re-encryption.");
       }
+      if (!revRes.ok) {
+        throw new Error("Could not load revision history for re-encryption.");
+      }
+
       const actData = (await actRes.json()) as { entries?: EncryptedActivityDTO[] };
       const rawEntries = Array.isArray(actData.entries) ? actData.entries : [];
       for (const entry of rawEntries) {
@@ -1622,6 +1653,28 @@ export default function VaultWorkspace() {
           reencryptedActivities.push({ id: entry.id, encryptedPayload: reenc });
         } catch {
           // Skip entries that cannot be decrypted with current key
+        }
+      }
+
+      const revData = (await revRes.json()) as { revisions?: EncryptedRevisionDTO[] };
+      const rawRevisions = Array.isArray(revData.revisions) ? revData.revisions : [];
+      for (const rev of rawRevisions) {
+        try {
+          const [metaPlain, contentPlain] = await Promise.all([
+            decryptWithKey(rev.encryptedMeta, encryptionKey),
+            decryptWithKey(rev.encryptedContent, encryptionKey),
+          ]);
+          const [nextMeta, nextContent] = await Promise.all([
+            encryptWithKey(metaPlain, nextDerived.encryptionKey),
+            encryptWithKey(contentPlain, nextDerived.encryptionKey),
+          ]);
+          reencryptedRevisions.push({
+            id: rev.id,
+            encryptedMeta: nextMeta,
+            encryptedContent: nextContent,
+          });
+        } catch {
+          // Skip revisions that cannot be decrypted with current key
         }
       }
     }
@@ -1634,6 +1687,7 @@ export default function VaultWorkspace() {
         newKdfSalt,
         newAuthKey: nextDerived.authKey,
         notes: reencryptedNotes,
+        revisions: reencryptedRevisions,
         activities: reencryptedActivities,
       }),
     });
@@ -1686,6 +1740,22 @@ export default function VaultWorkspace() {
   }, []);
 
   const hasSplitNote = Boolean(splitNote);
+  const openFindBar = useCallback(
+    (showReplace: boolean) => {
+      const ed =
+        focusedPane === "split" && hasSplitNote
+          ? splitEditorRef.current
+          : primaryEditorRef.current;
+      const selected = ed?.getSelectedText() ?? "";
+      if (selected) {
+        setFindSeedQuery((prev) => ({ text: selected, seq: (prev?.seq ?? 0) + 1 }));
+      }
+      setFindShowReplace(showReplace);
+      setFindOpen(true);
+    },
+    [focusedPane, hasSplitNote]
+  );
+
   const handleFindClose = useCallback(() => {
     setFindOpen(false);
     primaryEditorRef.current?.updateSearchHighlights(null);
@@ -1741,6 +1811,16 @@ export default function VaultWorkspace() {
         setSidebarOpen((v) => !v);
         return;
       }
+      if (mod && e.shiftKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        if (historyOpen && historyInitialTab === "activity") {
+          setHistoryOpen(false);
+        } else {
+          setHistoryInitialTab("activity");
+          setHistoryOpen(true);
+        }
+        return;
+      }
       if (mod && e.shiftKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         setFindOpen(false);
@@ -1752,15 +1832,13 @@ export default function VaultWorkspace() {
         if (findOpen) {
           handleFindClose();
         } else {
-          setFindShowReplace(false);
-          setFindOpen(true);
+          openFindBar(false);
         }
         return;
       }
       if (mod && e.key.toLowerCase() === "h") {
         e.preventDefault();
-        setFindShowReplace(true);
-        setFindOpen(true);
+        openFindBar(true);
         return;
       }
       if (mod && !e.shiftKey && e.key.toLowerCase() === "g") {
@@ -1795,7 +1873,10 @@ export default function VaultWorkspace() {
     activeNote?.language,
     cursorStats.line,
     findOpen,
+    openFindBar,
     handleFindClose,
+    historyOpen,
+    historyInitialTab,
   ]);
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
@@ -1870,6 +1951,7 @@ export default function VaultWorkspace() {
         id: "activity",
         label: "Recent Activity (History Tracker)",
         hint: "See what was added or changed recently",
+        shortcut: "⌘⇧A",
         icon: "history",
         run: () => {
           setHistoryInitialTab("activity");
@@ -2181,8 +2263,11 @@ export default function VaultWorkspace() {
           <button
             type="button"
             onClick={() => {
-              setFindShowReplace(false);
-              setFindOpen((v) => !v);
+              if (findOpen) {
+                handleFindClose();
+              } else {
+                openFindBar(false);
+              }
             }}
             disabled={!focusedNote}
             title="Find & Replace (Cmd/Ctrl+F or Cmd/Ctrl+H)"
@@ -2349,6 +2434,45 @@ export default function VaultWorkspace() {
 
                 <hr className="my-1 border-[#262e3a]" />
                 <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#6e7681]">
+                  Paragraph Block Operations
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    applyTextTransform("Sorted blocks A → Z", (txt) => ({
+                      result: sortBlocks(txt, "asc"),
+                    }))
+                  }
+                  className="w-full text-left px-3 py-1.5 hover:bg-[#21262d] text-[#e6edf3] cursor-pointer"
+                >
+                  Sort Blocks Ascending (A → Z)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    applyTextTransform("Sorted blocks Z → A", (txt) => ({
+                      result: sortBlocks(txt, "desc"),
+                    }))
+                  }
+                  className="w-full text-left px-3 py-1.5 hover:bg-[#21262d] text-[#e6edf3] cursor-pointer"
+                >
+                  Sort Blocks Descending (Z → A)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    applyTextTransform("Removed duplicate blocks", (txt) => {
+                      const out = deduplicateBlocks(txt);
+                      return { result: out.result, note: `${out.removed} removed` };
+                    })
+                  }
+                  className="w-full text-left px-3 py-1.5 hover:bg-[#21262d] text-[#e6edf3] cursor-pointer"
+                >
+                  Remove Duplicate Blocks
+                </button>
+
+                <hr className="my-1 border-[#262e3a]" />
+                <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#6e7681]">
                   Format &amp; Insert
                 </div>
                 <button
@@ -2462,7 +2586,7 @@ export default function VaultWorkspace() {
               setHistoryInitialTab("activity");
               setHistoryOpen(true);
             }}
-            title="Recent Activity & Time Machine"
+            title="Recent Activity & Time Machine (Cmd/Ctrl+Shift+A)"
             className="p-1.5 rounded-md text-[#8b949e] hover:bg-[#1e2530] hover:text-emerald-300 transition-colors cursor-pointer"
           >
             <History className="w-4 h-4" />
@@ -2700,6 +2824,7 @@ export default function VaultWorkspace() {
             <FindReplaceBar
               open={findOpen}
               initialShowReplace={findShowReplace}
+              seedQuery={findSeedQuery}
               summary={findSummary}
               canUndo={historyDepth.canUndo}
               canRedo={historyDepth.canRedo}
@@ -2800,7 +2925,7 @@ export default function VaultWorkspace() {
                         updateLocalNote(activeNote.id, (n) => ({
                           ...n,
                           content: next,
-                          sizeBytes: new TextEncoder().encode(next).length,
+                          sizeBytes: next.length,
                         }))
                       }
                       onBookmarksChange={(nextBm) =>
@@ -2892,7 +3017,7 @@ export default function VaultWorkspace() {
                           updateLocalNote(splitNote.id, (n) => ({
                             ...n,
                             content: next,
-                            sizeBytes: new TextEncoder().encode(next).length,
+                            sizeBytes: next.length,
                           }))
                         }
                         onBookmarksChange={(nextBm) =>

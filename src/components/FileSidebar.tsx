@@ -119,7 +119,7 @@ export default function FileSidebar({
         const list = byFolder.get(note.folder) ?? [];
         list.push(note);
         byFolder.set(note.folder, list);
-      } else {
+      } else if (!note.pinned) {
         root.push(note);
       }
     }
@@ -634,7 +634,7 @@ export default function FileSidebar({
               dropTargetFolder === "__root__" ? "bg-emerald-500/10 ring-1 ring-emerald-400/70 p-1" : ""
             }`}
           >
-            {folderGroups.length > 0 || pinnedNotes.length > 0 || draggingNoteId ? (
+            {rootNotes.length > 0 || dropTargetFolder === "__root__" || draggingNoteId ? (
               <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#6e7681]">
                 {dropTargetFolder === "__root__" ? "Drop to move to Root" : "Notes"}
               </div>

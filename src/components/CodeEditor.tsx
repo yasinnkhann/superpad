@@ -66,6 +66,13 @@ import { css } from "@codemirror/lang-css";
 import { xml } from "@codemirror/lang-xml";
 import { yaml } from "@codemirror/lang-yaml";
 import type { LanguageMode, ThemeMode } from "@/types/vault";
+import {
+  type SearchMatchSummary,
+  type SearchOptions,
+  collectMatches,
+} from "@/lib/search";
+
+export type { SearchMatchSummary, SearchOptions };
 
 export interface CursorStats {
   line: number;
@@ -74,22 +81,9 @@ export interface CursorStats {
   selLines: number;
 }
 
-export interface SearchOptions {
-  query: string;
-  replaceText?: string;
-  caseSensitive: boolean;
-  wholeWord: boolean;
-  useRegex: boolean;
-}
-
-export interface SearchMatchSummary {
-  total: number;
-  currentIndex: number; // 1-based, 0 when none
-  error?: string;
-}
-
 export interface CodeEditorHandle {
   focus: () => void;
+  getSelectedText: () => string;
   undo: () => boolean;
   redo: () => boolean;
   canUndo: () => boolean;
@@ -374,13 +368,8 @@ function extractBookmarkLineNumbers(state: EditorState): number[] {
 // Search Highlight Decorations
 // ==========================================
 
-interface MatchRange {
-  from: number;
-  to: number;
-}
-
 const setSearchHighlightsEffect = StateEffect.define<{
-  matches: MatchRange[];
+  matches: { from: number; to: number }[];
   activeIndex: number;
 }>();
 
@@ -410,45 +399,6 @@ const searchHighlightField = StateField.define<DecorationSet>({
   },
   provide: (f) => EditorView.decorations.from(f),
 });
-
-function compileSearchRegex(opts: SearchOptions): { regex: RegExp | null; error?: string } {
-  if (!opts.query) return { regex: null };
-  try {
-    let source = opts.useRegex
-      ? opts.query
-      : opts.query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    if (opts.wholeWord) {
-      source = `\\b(?:${source})\\b`;
-    }
-    const flags = opts.caseSensitive ? "g" : "gi";
-    return { regex: new RegExp(source, flags) };
-  } catch (err) {
-    return {
-      regex: null,
-      error: err instanceof Error ? err.message : "Invalid regex",
-    };
-  }
-}
-
-function collectMatches(text: string, opts: SearchOptions): { matches: MatchRange[]; error?: string } {
-  const { regex, error } = compileSearchRegex(opts);
-  if (error) return { matches: [], error };
-  if (!regex) return { matches: [] };
-
-  const matches: MatchRange[] = [];
-  let m: RegExpExecArray | null;
-  let guard = 0;
-  while ((m = regex.exec(text)) !== null) {
-    if (m[0].length === 0) {
-      regex.lastIndex++;
-      if (regex.lastIndex > text.length) break;
-      continue;
-    }
-    matches.push({ from: m.index, to: m.index + m[0].length });
-    if (++guard > 20_000) break;
-  }
-  return { matches };
-}
 
 // ==========================================
 // CodeEditor Component
@@ -752,6 +702,15 @@ const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function CodeEd
     () => ({
       focus() {
         viewRef.current?.focus();
+      },
+      getSelectedText(): string {
+        const view = viewRef.current;
+        if (!view) return "";
+        const { from, to } = view.state.selection.main;
+        if (from === to) return "";
+        const selected = view.state.sliceDoc(from, to);
+        if (selected.includes("\n") || selected.length > 200) return "";
+        return selected;
       },
       undo(): boolean {
         const view = viewRef.current;

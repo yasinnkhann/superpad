@@ -12,14 +12,17 @@ import {
   importRawEncryptionKey,
 } from "@/lib/crypto";
 import {
+  deduplicateBlocks,
   deduplicateLines,
   extractParagraphBlocks,
   formatJsonText,
   removeEmptyLines,
   runBooleanScanner,
+  sortBlocks,
   sortLines,
   trimTrailingWhitespace,
 } from "@/lib/scanner";
+import { collectMatches } from "@/lib/search";
 import {
   createSession,
   generateDecoySalt,
@@ -231,6 +234,94 @@ describe("Boolean Block Scanner & Text Transforms", () => {
 
     const bad = formatJsonText("{not json}", false);
     expect(bad.ok).toBe(false);
+  });
+
+  it("sorts and deduplicates multi-line paragraph blocks intact", () => {
+    const raw = [
+      "zebra title\nhttps://example.com/z",
+      "",
+      "alpha title\nhttps://example.com/a",
+      "",
+      "zebra title\nhttps://example.com/z",
+      "",
+      "beta title\nhttps://example.com/b",
+    ].join("\n");
+
+    const dedup = deduplicateBlocks(raw);
+    expect(dedup.removed).toBe(1);
+    expect(dedup.result).toBe(
+      [
+        "zebra title\nhttps://example.com/z",
+        "alpha title\nhttps://example.com/a",
+        "beta title\nhttps://example.com/b",
+      ].join("\n\n")
+    );
+
+    expect(sortBlocks(dedup.result, "asc")).toBe(
+      [
+        "alpha title\nhttps://example.com/a",
+        "beta title\nhttps://example.com/b",
+        "zebra title\nhttps://example.com/z",
+      ].join("\n\n")
+    );
+
+    expect(sortBlocks(dedup.result, "desc")).toBe(
+      [
+        "zebra title\nhttps://example.com/z",
+        "beta title\nhttps://example.com/b",
+        "alpha title\nhttps://example.com/a",
+      ].join("\n\n")
+    );
+  });
+
+  it("runs fast substring search, regex search, whole-word search, and Unicode fallback accurately", () => {
+    const plain = collectMatches("Alpha beta ALPHA alpha", {
+      query: "alpha",
+      caseSensitive: false,
+      wholeWord: false,
+      useRegex: false,
+    });
+    expect(plain.matches).toEqual([
+      { from: 0, to: 5 },
+      { from: 11, to: 16 },
+      { from: 17, to: 22 },
+    ]);
+
+    const exact = collectMatches("Alpha beta ALPHA", {
+      query: "ALPHA",
+      caseSensitive: true,
+      wholeWord: false,
+      useRegex: false,
+    });
+    expect(exact.matches).toEqual([{ from: 11, to: 16 }]);
+
+    const wholeWord = collectMatches("cat scatter cat", {
+      query: "cat",
+      caseSensitive: false,
+      wholeWord: true,
+      useRegex: false,
+    });
+    expect(wholeWord.matches).toEqual([
+      { from: 0, to: 3 },
+      { from: 12, to: 15 },
+    ]);
+
+    // Dotted I changes length on toLowerCase(), so it must fall back to regex for exact offsets
+    const unicodeRes = collectMatches("İ foo bar", {
+      query: "foo",
+      caseSensitive: false,
+      wholeWord: false,
+      useRegex: false,
+    });
+    expect(unicodeRes.matches).toEqual([{ from: 2, to: 5 }]);
+
+    const badRegex = collectMatches("abc", {
+      query: "[unclosed",
+      caseSensitive: false,
+      wholeWord: false,
+      useRegex: true,
+    });
+    expect(badRegex.error).toBeTruthy();
   });
 });
 

@@ -169,6 +169,7 @@ export default function ScannerModal({
   const [scope, setScope] = useState<"current" | "open" | "all">("current");
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copiedAll, setCopiedAll] = useState(false);
   const allInputRef = useRef<HTMLInputElement | null>(null);
   const resultsRef = useRef<HTMLDivElement | null>(null);
 
@@ -255,6 +256,17 @@ export default function ScannerModal({
     },
     [onJumpToMatch, onClose]
   );
+
+  const handleCopyAll = useCallback(async () => {
+    if (matches.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(matches.map((m) => m.content).join("\n\n"));
+      setCopiedAll(true);
+      setTimeout(() => setCopiedAll(false), 1500);
+    } catch {
+      // Ignore clipboard failures
+    }
+  }, [matches]);
 
   if (!open) return null;
 
@@ -435,14 +447,33 @@ export default function ScannerModal({
               </button>
 
               {matches.length > 0 ? (
-                <button
-                  type="button"
-                  onClick={handleExport}
-                  className="px-2.5 py-1 rounded-md text-xs inline-flex items-center gap-1.5 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 cursor-pointer transition-colors"
-                >
-                  <FilePlus2 className="w-3.5 h-3.5" />
-                  <span>Save Matches to New Note</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyAll()}
+                    className="px-2.5 py-1 rounded-md text-xs inline-flex items-center gap-1.5 bg-[#1b222c] hover:bg-[#262f3f] text-[#c9d1d9] border border-[#2b323d] cursor-pointer transition-colors"
+                  >
+                    {copiedAll ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        <span className="text-emerald-400">Copied All</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy All</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExport}
+                    className="px-2.5 py-1 rounded-md text-xs inline-flex items-center gap-1.5 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 cursor-pointer transition-colors"
+                  >
+                    <FilePlus2 className="w-3.5 h-3.5" />
+                    <span>Save Matches to New Note</span>
+                  </button>
+                </>
               ) : null}
 
               {hasCriteria ? (

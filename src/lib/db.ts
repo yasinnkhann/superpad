@@ -4,6 +4,7 @@ import path from "node:path";
 import { createClient, type Client } from "@libsql/client";
 
 export const MAX_ACTIVITY_ENTRIES = 200;
+export const MAX_REVISIONS_PER_NOTE = 10;
 
 let cachedClient: Client | null = null;
 let schemaInitPromise: Promise<void> | null = null;

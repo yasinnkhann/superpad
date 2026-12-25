@@ -197,6 +197,31 @@ export function sortLines(text: string, direction: "asc" | "desc" = "asc"): stri
   return sorted.join("\n");
 }
 
+export function sortBlocks(text: string, direction: "asc" | "desc" = "asc"): string {
+  const blocks = extractParagraphBlocks(text);
+  if (blocks.length <= 1) return text;
+  const sorted = [...blocks].sort((a, b) =>
+    direction === "asc"
+      ? a.flattened.localeCompare(b.flattened, undefined, { numeric: true, sensitivity: "base" })
+      : b.flattened.localeCompare(a.flattened, undefined, { numeric: true, sensitivity: "base" })
+  );
+  return sorted.map((b) => b.content).join("\n\n");
+}
+
+export function deduplicateBlocks(text: string): { result: string; removed: number } {
+  const blocks = extractParagraphBlocks(text);
+  if (blocks.length === 0) return { result: text.trim() ? text : "", removed: 0 };
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const block of blocks) {
+    if (!seen.has(block.content)) {
+      seen.add(block.content);
+      kept.push(block.content);
+    }
+  }
+  return { result: kept.join("\n\n"), removed: blocks.length - kept.length };
+}
+
 export function deduplicateLines(text: string): { result: string; removed: number } {
   const lines = text.split("\n");
   const seen = new Set<string>();
