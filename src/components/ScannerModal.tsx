@@ -16,6 +16,9 @@ import {
   Copy,
   CornerDownRight,
   FilePlus2,
+  Loader2,
+  Pencil,
+  Save,
   Search,
   Trash2,
   X,
@@ -29,6 +32,10 @@ interface ScannerModalProps {
   openNoteIds: string[];
   activeNoteId: string | null;
   onJumpToMatch: (match: ScannerMatch) => void;
+  onUpdateMatch?: (
+    match: ScannerMatch,
+    nextBlock: string | null
+  ) => Promise<{ ok: boolean; error?: string }>;
   onExportMatchesToNote: (title: string, content: string) => void;
   onClose: () => void;
 }
@@ -92,6 +99,18 @@ interface ScannerMatchCardProps {
   cardKey: string;
   termRegex: RegExp | null;
   isCopied: boolean;
+  isEditing: boolean;
+  canEdit: boolean;
+  busy: boolean;
+  draftText: string;
+  editError: string;
+  confirmDelete: boolean;
+  onDraftChange: (value: string) => void;
+  onStartEdit: (cardKey: string, content: string) => void;
+  onCancelEdit: () => void;
+  onSaveEdit: (match: ScannerMatch) => void | Promise<void>;
+  onRequestDelete: () => void;
+  onConfirmDelete: (match: ScannerMatch) => void | Promise<void>;
   onCopy: (key: string, text: string) => void;
   onJump: (match: ScannerMatch) => void;
 }
@@ -102,54 +121,171 @@ const ScannerMatchCard = memo(function ScannerMatchCard({
   cardKey,
   termRegex,
   isCopied,
+  isEditing,
+  canEdit,
+  busy,
+  draftText,
+  editError,
+  confirmDelete,
+  onDraftChange,
+  onStartEdit,
+  onCancelEdit,
+  onSaveEdit,
+  onRequestDelete,
+  onConfirmDelete,
   onCopy,
   onJump,
 }: ScannerMatchCardProps) {
+  const rowCount = isEditing ? Math.min(12, Math.max(2, draftText.split("\n").length + 1)) : 2;
+
   return (
-    <div className="rounded-lg bg-[#131820] border border-[#262e3a] hover:border-[#3c485a] p-3.5 transition-colors">
-      <div className="font-mono text-[13px] leading-relaxed text-[#e6edf3] whitespace-pre-wrap break-words">
-        {renderHighlightedText(match.content, termRegex)}
-      </div>
+    <div
+      className={`rounded-lg bg-[#131820] border p-3.5 transition-colors ${
+        isEditing ? "border-emerald-500/60" : "border-[#262e3a] hover:border-[#3c485a]"
+      }`}
+    >
+      {isEditing ? (
+        <div className="space-y-2.5">
+          <textarea
+            value={draftText}
+            onChange={(e) => onDraftChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                if (!busy) onCancelEdit();
+              } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                e.preventDefault();
+                if (!busy) onSaveEdit(match);
+              }
+            }}
+            rows={rowCount}
+            autoFocus
+            disabled={busy}
+            className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#30363d] focus:border-emerald-500 font-mono text-[13px] leading-relaxed text-[#e6edf3] outline-none resize-y disabled:opacity-60"
+          />
 
-      <div className="mt-3 pt-2.5 border-t border-[#1e2530] flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-[11px] font-mono text-[#8b949e]">
-          <span className="text-[#6e7681]">#{index + 1}</span>
-          <span className="px-1.5 py-0.5 rounded bg-[#1b222c] text-[#c9d1d9]">
-            {match.noteFolder ? `${match.noteFolder} / ` : ""}
-            {match.noteTitle}
-          </span>
-          <span>Ln {match.lineNumber}</span>
+          {editError ? (
+            <p className="text-[11px] text-rose-400">{editError}</p>
+          ) : null}
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[11px] font-mono text-[#8b949e]">
+              <span className="text-[#6e7681]">#{index + 1}</span>
+              <span className="px-1.5 py-0.5 rounded bg-[#1b222c] text-[#c9d1d9]">
+                {match.noteFolder ? `${match.noteFolder} / ` : ""}
+                {match.noteTitle}
+              </span>
+              <span>Ln {match.lineNumber}</span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {confirmDelete ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onConfirmDelete(match)}
+                  className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Confirm Delete</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onRequestDelete}
+                  className="px-2 py-1 rounded bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/25 text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Delete</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onCancelEdit}
+                className="px-2 py-1 rounded bg-[#1b222c] hover:bg-[#262f3f] text-[#c9d1d9] text-[11px] cursor-pointer disabled:opacity-40"
+              >
+                Cancel
+              </button>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onSaveEdit(match)}
+                title="Save change (Cmd/Ctrl+Enter)"
+                className="px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-[#0b0e14] font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
+              >
+                {busy ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Save className="w-3 h-3" />
+                )}
+                <span>{busy ? "Saving..." : "Save"}</span>
+              </button>
+            </div>
+          </div>
         </div>
+      ) : (
+        <>
+          <div className="font-mono text-[13px] leading-relaxed text-[#e6edf3] whitespace-pre-wrap break-words">
+            {renderHighlightedText(match.content, termRegex)}
+          </div>
 
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => onCopy(cardKey, match.content)}
-            className="px-2 py-1 rounded bg-[#1b222c] hover:bg-[#262f3f] text-[#c9d1d9] text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors"
-          >
-            {isCopied ? (
-              <>
-                <Check className="w-3 h-3 text-emerald-400" />
-                <span className="text-emerald-400">Copied</span>
-              </>
-            ) : (
-              <>
-                <Copy className="w-3 h-3" />
-                <span>Copy</span>
-              </>
-            )}
-          </button>
+          <div className="mt-3 pt-2.5 border-t border-[#1e2530] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[11px] font-mono text-[#8b949e]">
+              <span className="text-[#6e7681]">#{index + 1}</span>
+              <span className="px-1.5 py-0.5 rounded bg-[#1b222c] text-[#c9d1d9]">
+                {match.noteFolder ? `${match.noteFolder} / ` : ""}
+                {match.noteTitle}
+              </span>
+              <span>Ln {match.lineNumber}</span>
+            </div>
 
-          <button
-            type="button"
-            onClick={() => onJump(match)}
-            className="px-2 py-1 rounded bg-[#1f6feb]/20 hover:bg-[#1f6feb]/35 text-sky-300 border border-[#1f6feb]/30 text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors"
-          >
-            <CornerDownRight className="w-3 h-3" />
-            <span>Jump to</span>
-          </button>
-        </div>
-      </div>
+            <div className="flex items-center gap-1.5">
+              {canEdit ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onStartEdit(cardKey, match.content)}
+                  className="px-2 py-1 rounded bg-[#1b222c] hover:bg-[#262f3f] text-[#c9d1d9] text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-40"
+                >
+                  <Pencil className="w-3 h-3" />
+                  <span>Edit</span>
+                </button>
+              ) : null}
+
+              <button
+                type="button"
+                onClick={() => onCopy(cardKey, match.content)}
+                className="px-2 py-1 rounded bg-[#1b222c] hover:bg-[#262f3f] text-[#c9d1d9] text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors"
+              >
+                {isCopied ? (
+                  <>
+                    <Check className="w-3 h-3 text-emerald-400" />
+                    <span className="text-emerald-400">Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3 h-3" />
+                    <span>Copy</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onJump(match)}
+                className="px-2 py-1 rounded bg-[#1f6feb]/20 hover:bg-[#1f6feb]/35 text-sky-300 border border-[#1f6feb]/30 text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors"
+              >
+                <CornerDownRight className="w-3 h-3" />
+                <span>Jump to</span>
+              </button>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 });
@@ -160,6 +296,7 @@ export default function ScannerModal({
   openNoteIds,
   activeNoteId,
   onJumpToMatch,
+  onUpdateMatch,
   onExportMatchesToNote,
   onClose,
 }: ScannerModalProps) {
@@ -170,6 +307,11 @@ export default function ScannerModal({
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [copiedAll, setCopiedAll] = useState(false);
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [draftText, setDraftText] = useState("");
+  const [editError, setEditError] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
   const allInputRef = useRef<HTMLInputElement | null>(null);
   const resultsRef = useRef<HTMLDivElement | null>(null);
 
@@ -179,9 +321,24 @@ export default function ScannerModal({
 
   useEffect(() => {
     if (open) {
+      setEditingKey(null);
+      setEditError("");
+      setConfirmDelete(false);
       requestAnimationFrame(() => allInputRef.current?.focus());
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !editingKey && !savingEdit) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, editingKey, savingEdit, onClose]);
 
   const { matches, totalBlocks, highlightTerms } = useMemo(() => {
     if (!open) {
@@ -216,12 +373,25 @@ export default function ScannerModal({
     limit: number;
     showAll: boolean;
   }>({ source: matches, limit: INITIAL_BATCH, showAll: false });
+  const skipNextScrollResetRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
     if (renderState.source !== matches) {
-      if (resultsRef.current) resultsRef.current.scrollTop = 0;
-      setRenderState({ source: matches, limit: INITIAL_BATCH, showAll: false });
+      const preserveScroll = skipNextScrollResetRef.current;
+      skipNextScrollResetRef.current = false;
+      if (!preserveScroll && resultsRef.current) {
+        resultsRef.current.scrollTop = 0;
+      }
+      setRenderState((prev) =>
+        preserveScroll
+          ? {
+              source: matches,
+              limit: Math.max(INITIAL_BATCH, Math.min(prev.limit, matches.length)),
+              showAll: prev.showAll,
+            }
+          : { source: matches, limit: INITIAL_BATCH, showAll: false }
+      );
       return;
     }
     const target = renderState.showAll
@@ -268,6 +438,67 @@ export default function ScannerModal({
     }
   }, [matches]);
 
+  const handleStartEdit = useCallback((cardKey: string, content: string) => {
+    setEditingKey(cardKey);
+    setDraftText(content);
+    setEditError("");
+    setConfirmDelete(false);
+  }, []);
+
+  const handleCancelEdit = useCallback(() => {
+    setEditingKey(null);
+    setEditError("");
+    setConfirmDelete(false);
+  }, []);
+
+  const handleRequestDelete = useCallback(() => {
+    setConfirmDelete(true);
+  }, []);
+
+  const handleSaveEdit = useCallback(
+    async (match: ScannerMatch) => {
+      if (!onUpdateMatch || savingEdit) return;
+      const trimmed = draftText.replace(/\r\n/g, "\n").trim();
+      if (trimmed === match.content) {
+        setEditingKey(null);
+        setEditError("");
+        return;
+      }
+      setSavingEdit(true);
+      setEditError("");
+      skipNextScrollResetRef.current = true;
+      const res = await onUpdateMatch(match, trimmed.length > 0 ? trimmed : null);
+      setSavingEdit(false);
+      if (res.ok) {
+        setEditingKey(null);
+        setConfirmDelete(false);
+      } else {
+        skipNextScrollResetRef.current = false;
+        setEditError(res.error || "Could not update block.");
+      }
+    },
+    [onUpdateMatch, savingEdit, draftText]
+  );
+
+  const handleConfirmDelete = useCallback(
+    async (match: ScannerMatch) => {
+      if (!onUpdateMatch || savingEdit) return;
+      setSavingEdit(true);
+      setEditError("");
+      skipNextScrollResetRef.current = true;
+      const res = await onUpdateMatch(match, null);
+      setSavingEdit(false);
+      if (res.ok) {
+        setEditingKey(null);
+        setConfirmDelete(false);
+      } else {
+        skipNextScrollResetRef.current = false;
+        setEditError(res.error || "Could not delete block.");
+      }
+    },
+    [onUpdateMatch, savingEdit]
+  );
+
   if (!open) return null;
 
   const hasCriteria = Boolean(allInput.trim() || anyInput.trim() || excludeInput.trim());
@@ -295,9 +526,6 @@ export default function ScannerModal({
       <div
         className="w-full max-w-3xl h-[85vh] max-h-[760px] rounded-xl bg-[#131820] border border-[#30363d] shadow-2xl shadow-black/70 flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") onClose();
-        }}
       >
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-b border-[#262e3a] bg-[#161b22]">
@@ -514,6 +742,7 @@ export default function ScannerModal({
           ) : (
             visibleMatches.map((match, idx) => {
               const cardKey = `${match.noteId}-${match.startOffset}`;
+              const isEditingThis = editingKey === cardKey;
               return (
                 <ScannerMatchCard
                   key={cardKey}
@@ -522,6 +751,18 @@ export default function ScannerModal({
                   cardKey={cardKey}
                   termRegex={termRegex}
                   isCopied={copiedKey === cardKey}
+                  isEditing={isEditingThis}
+                  canEdit={Boolean(onUpdateMatch)}
+                  busy={savingEdit}
+                  draftText={isEditingThis ? draftText : ""}
+                  editError={isEditingThis ? editError : ""}
+                  confirmDelete={isEditingThis ? confirmDelete : false}
+                  onDraftChange={setDraftText}
+                  onStartEdit={handleStartEdit}
+                  onCancelEdit={handleCancelEdit}
+                  onSaveEdit={handleSaveEdit}
+                  onRequestDelete={handleRequestDelete}
+                  onConfirmDelete={handleConfirmDelete}
                   onCopy={handleCopy}
                   onJump={handleJump}
                 />

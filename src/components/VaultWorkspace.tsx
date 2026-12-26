@@ -77,6 +77,7 @@ import {
   saveEncryptedDraft,
 } from "@/lib/drafts";
 import {
+  applyBlockEditToText,
   computeTextStats,
   createDateStamp,
   deduplicateBlocks,
@@ -704,6 +705,7 @@ export default function VaultWorkspace() {
         prev.map((n) => {
           if (n.id !== noteId) return n;
           const next = updater(n);
+          if (next === n) return n;
           scheduleDraftBackup(next);
           return next;
         })
@@ -1498,6 +1500,48 @@ export default function VaultWorkspace() {
       });
     });
   };
+
+  // In-place Edit or Delete of a scanned paragraph block
+  const handleUpdateScannerMatch = useCallback(
+    async (
+      match: ScannerMatch,
+      nextBlock: string | null
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const target = notesById.get(match.noteId);
+      if (!target) {
+        return { ok: false, error: "Note no longer exists." };
+      }
+      const outcome = applyBlockEditToText(
+        target.content,
+        match.startOffset,
+        match.endOffset,
+        match.content,
+        nextBlock
+      );
+      if (!outcome.ok) {
+        return { ok: false, error: outcome.error };
+      }
+      const updatedNote: NoteRecord = {
+        ...target,
+        content: outcome.nextText,
+        sizeBytes: outcome.nextText.length,
+      };
+      setNotes((prev) => prev.map((n) => (n.id === target.id ? updatedNote : n)));
+      scheduleDraftBackup(updatedNote);
+
+      const saved = await saveNoteById(target.id, { noteOverride: updatedNote });
+      if (saved) {
+        showToast(
+          outcome.deleted
+            ? `Deleted block from "${target.title}"`
+            : `Saved block in "${target.title}"`,
+          "success"
+        );
+      }
+      return { ok: true };
+    },
+    [notesById, scheduleDraftBackup, saveNoteById, showToast]
+  );
 
   // Split Pane Toggle
   const handleToggleSplit = async () => {
@@ -2922,11 +2966,15 @@ export default function VaultWorkspace() {
                       tabSize={settings.tabSize}
                       showLineNumbers={settings.showLineNumbers}
                       onChange={(next) =>
-                        updateLocalNote(activeNote.id, (n) => ({
-                          ...n,
-                          content: next,
-                          sizeBytes: next.length,
-                        }))
+                        updateLocalNote(activeNote.id, (n) =>
+                          n.content === next
+                            ? n
+                            : {
+                                ...n,
+                                content: next,
+                                sizeBytes: next.length,
+                              }
+                        )
                       }
                       onBookmarksChange={(nextBm) =>
                         updateLocalNote(activeNote.id, (n) => ({ ...n, bookmarks: nextBm }))
@@ -3014,11 +3062,15 @@ export default function VaultWorkspace() {
                         tabSize={settings.tabSize}
                         showLineNumbers={settings.showLineNumbers}
                         onChange={(next) =>
-                          updateLocalNote(splitNote.id, (n) => ({
-                            ...n,
-                            content: next,
-                            sizeBytes: next.length,
-                          }))
+                          updateLocalNote(splitNote.id, (n) =>
+                            n.content === next
+                              ? n
+                              : {
+                                  ...n,
+                                  content: next,
+                                  sizeBytes: next.length,
+                                }
+                          )
                         }
                         onBookmarksChange={(nextBm) =>
                           updateLocalNote(splitNote.id, (n) => ({ ...n, bookmarks: nextBm }))
@@ -3217,6 +3269,7 @@ export default function VaultWorkspace() {
         openNoteIds={openTabIds}
         activeNoteId={focusedNote?.id ?? null}
         onJumpToMatch={handleJumpToScannerMatch}
+        onUpdateMatch={handleUpdateScannerMatch}
         onExportMatchesToNote={(title, content) => {
           void createNoteOnServer(title, content, "", "plain").then((created) => {
             if (created) showToast(`Created "${title}" with search results`, "success");

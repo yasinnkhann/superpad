@@ -12,10 +12,12 @@ import {
   importRawEncryptionKey,
 } from "@/lib/crypto";
 import {
+  applyBlockEditToText,
   deduplicateBlocks,
   deduplicateLines,
   extractParagraphBlocks,
   formatJsonText,
+  getCachedOrExtractNoteBlocks,
   removeEmptyLines,
   runBooleanScanner,
   sortBlocks,
@@ -272,6 +274,85 @@ describe("Boolean Block Scanner & Text Transforms", () => {
         "alpha title\nhttps://example.com/a",
       ].join("\n\n")
     );
+  });
+
+  it("splices in-place scanner block edits/deletions and invalidates cache on same-length edits", () => {
+    const noteText = [
+      "first entry\nhttps://example.com/1",
+      "",
+      "second entry foo\nhttps://example.com/2",
+      "",
+      "third entry\nhttps://example.com/3",
+    ].join("\n");
+
+    const note = makeNote("n-edit", "links.txt", "", noteText);
+    const blocksBefore = getCachedOrExtractNoteBlocks(note);
+    const target = blocksBefore[1];
+
+    // Same-length edit (foo -> bar) must invalidate block cache immediately
+    const edited = applyBlockEditToText(
+      note.content,
+      target.startOffset,
+      target.endOffset,
+      target.content,
+      "second entry bar\nhttps://example.com/2"
+    );
+    expect(edited.ok).toBe(true);
+    if (edited.ok) {
+      expect(edited.deleted).toBe(false);
+      const updatedNote = { ...note, content: edited.nextText };
+      const blocksAfter = getCachedOrExtractNoteBlocks(updatedNote);
+      expect(blocksAfter[1].content).toBe("second entry bar\nhttps://example.com/2");
+    }
+
+    // Deleting middle, first, last, and sole blocks leaves clean blank-line separators
+    const delMid = applyBlockEditToText(
+      noteText,
+      target.startOffset,
+      target.endOffset,
+      target.content,
+      null
+    );
+    expect(delMid).toEqual({
+      ok: true,
+      deleted: true,
+      nextText: "first entry\nhttps://example.com/1\n\nthird entry\nhttps://example.com/3",
+    });
+
+    const delFirst = applyBlockEditToText(
+      noteText,
+      blocksBefore[0].startOffset,
+      blocksBefore[0].endOffset,
+      blocksBefore[0].content,
+      "   "
+    );
+    expect(delFirst).toEqual({
+      ok: true,
+      deleted: true,
+      nextText: "second entry foo\nhttps://example.com/2\n\nthird entry\nhttps://example.com/3",
+    });
+
+    const delLast = applyBlockEditToText(
+      noteText,
+      blocksBefore[2].startOffset,
+      blocksBefore[2].endOffset,
+      blocksBefore[2].content,
+      null
+    );
+    expect(delLast).toEqual({
+      ok: true,
+      deleted: true,
+      nextText: "first entry\nhttps://example.com/1\n\nsecond entry foo\nhttps://example.com/2",
+    });
+
+    const stale = applyBlockEditToText(
+      noteText,
+      target.startOffset,
+      target.endOffset,
+      "stale mismatched text",
+      "replacement"
+    );
+    expect(stale.ok).toBe(false);
   });
 
   it("runs fast substring search, regex search, whole-word search, and Unicode fallback accurately", () => {

@@ -17,9 +17,7 @@ interface IndexedBlock {
 }
 
 interface CachedNoteBlocks {
-  contentLength: number;
-  version?: number;
-  sample: string;
+  content: string;
   blocks: IndexedBlock[];
 }
 
@@ -91,22 +89,14 @@ export function extractParagraphBlocks(text: string): IndexedBlock[] {
 }
 
 export function getCachedOrExtractNoteBlocks(note: NoteRecord): IndexedBlock[] {
-  const sample = note.content.slice(0, 64);
   const cached = noteBlocksCache.get(note.id);
-  if (
-    cached &&
-    cached.contentLength === note.content.length &&
-    cached.version === note.version &&
-    cached.sample === sample
-  ) {
+  if (cached && cached.content === note.content) {
     return cached.blocks;
   }
 
   const blocks = extractParagraphBlocks(note.content);
   noteBlocksCache.set(note.id, {
-    contentLength: note.content.length,
-    version: note.version,
-    sample,
+    content: note.content,
     blocks,
   });
 
@@ -116,6 +106,69 @@ export function getCachedOrExtractNoteBlocks(note: NoteRecord): IndexedBlock[] {
   }
 
   return blocks;
+}
+
+/**
+ * Safely splices an edited or deleted paragraph block back into a note's text
+ * after verifying the target slice matches what the user saw in the scanner.
+ */
+export function applyBlockEditToText(
+  fullText: string,
+  startOffset: number,
+  endOffset: number,
+  expectedBlock: string,
+  nextBlock: string | null
+): { ok: true; nextText: string; deleted: boolean } | { ok: false; error: string } {
+  if (
+    startOffset < 0 ||
+    endOffset > fullText.length ||
+    startOffset > endOffset ||
+    fullText.slice(startOffset, endOffset) !== expectedBlock
+  ) {
+    return {
+      ok: false,
+      error: "Block changed since last scan. Refresh your search and try again.",
+    };
+  }
+
+  const normalizedNext = nextBlock === null ? "" : nextBlock.replace(/\r\n/g, "\n").trim();
+  const before = fullText.slice(0, startOffset);
+  const after = fullText.slice(endOffset);
+
+  if (normalizedNext.length > 0) {
+    return {
+      ok: true,
+      nextText: `${before}${normalizedNext}${after}`,
+      deleted: false,
+    };
+  }
+
+  // Deletion: collapse separator cleanly without leaving extra blank lines
+  if (/^[ \t]*\n(?:[ \t]*\n)+/.test(after)) {
+    const cleanBefore = before.replace(/[ \t]+$/, "");
+    const cleanAfter = after.replace(/^[ \t]*\n(?:[ \t]*\n)+/, "");
+    return {
+      ok: true,
+      nextText: `${cleanBefore}${cleanAfter}`,
+      deleted: true,
+    };
+  }
+
+  if (/(?:\n[ \t]*)+$/.test(before)) {
+    const cleanBefore = before.replace(/(?:\n[ \t]*)+$/, "");
+    const preserveTrailingNewline = /\n[ \t]*$/.test(after) ? "\n" : "";
+    return {
+      ok: true,
+      nextText: `${cleanBefore}${preserveTrailingNewline}`,
+      deleted: true,
+    };
+  }
+
+  return {
+    ok: true,
+    nextText: "",
+    deleted: true,
+  };
 }
 
 /**

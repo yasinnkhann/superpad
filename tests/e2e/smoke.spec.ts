@@ -86,8 +86,26 @@ test("core workspace flows: sidebar pins, Cmd+F selection & toggle, >250 scanner
 
   await page.getByRole("button", { name: "Copy All" }).click();
   await expect(page.getByText("Copied All")).toBeVisible();
+
+  // In-place edit inside Scanner updates the card, underlying note, and persists
+  await page.getByRole("button", { name: "Edit" }).nth(1).click();
+  const cardTextarea = page.locator("textarea").first();
+  await expect(cardTextarea).toBeVisible();
+  await cardTextarea.fill("alpha block-2 edited-in-place\nhttps://example.com/2");
+  await page.getByRole("button", { name: "Save", exact: true }).first().click();
+  await expect(page.getByText('Saved block in "items.txt"')).toBeVisible();
+  await expect(page.getByText("edited-in-place").first()).toBeVisible();
+
+  // In-place delete removes the entry cleanly
+  await page.getByRole("button", { name: "Edit" }).nth(2).click();
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await page.getByRole("button", { name: "Confirm Delete" }).click();
+  await expect(page.getByText('Deleted block from "items.txt"')).toBeVisible();
+  await expect(page.getByText("319 matching entries")).toBeVisible();
+
   await page.keyboard.press("Escape");
   await expect(page.getByText("Boolean Block Scanner")).toBeHidden();
+  await expect(page.locator(".cm-content")).toContainText("edited-in-place");
 
   // 6. Edit note and save -> verify Activity History (Cmd/Ctrl+Shift+A) & Time Machine Diff
   await cmContent.click();
@@ -103,8 +121,8 @@ test("core workspace flows: sidebar pins, Cmd+F selection & toggle, >250 scanner
   await expect(page.getByText("brand-new-added-line").first()).toBeVisible();
 
   await page.getByRole("button", { name: "Inspect diff" }).first().click();
-  await expect(page.getByRole("button", { name: "This Note" })).toBeVisible();
-  await page.getByRole("button", { name: /v2 \(Latest\)/ }).click();
+  await expect(page.getByRole("button", { name: "This Note", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: /\(Latest\)/ }).click();
   await expect(page.getByText("brand-new-added-line").first()).toBeVisible();
   await page.keyboard.press("Escape");
 
@@ -122,7 +140,7 @@ test("core workspace flows: sidebar pins, Cmd+F selection & toggle, >250 scanner
   await page.keyboard.press(`${MOD}+Shift+a`);
   await expect(page.getByText("brand-new-added-line").first()).toBeVisible();
   await page.getByRole("button", { name: "This Note", exact: true }).click();
-  // Verify pre-rotation v2 snapshot (with diff against v1) is still decryptable under new password
-  await page.getByRole("button", { name: /^v2\b/ }).click();
+  // Verify pre-rotation v4 snapshot (with diff against v3) is still decryptable under new password
+  await page.getByRole("button", { name: /^v4\b/ }).click();
   await expect(page.getByText("brand-new-added-line").first()).toBeVisible();
 });
