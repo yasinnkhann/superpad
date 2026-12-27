@@ -520,21 +520,49 @@ export default function VaultWorkspace() {
           }
         }
 
-        setNotes(merged);
-        setTrashedNotes(remoteTrash);
+        const notesUnchanged =
+          merged.length === localNotes.length &&
+          merged.every((n, i) => n === localNotes[i]);
+        if (!notesUnchanged) {
+          setNotes(merged);
+        }
+
+        setTrashedNotes((prev) => {
+          if (
+            prev.length === remoteTrash.length &&
+            prev.every(
+              (n, i) =>
+                n.id === remoteTrash[i].id &&
+                n.version === remoteTrash[i].version &&
+                n.updatedAt === remoteTrash[i].updatedAt
+            )
+          ) {
+            return prev;
+          }
+          return remoteTrash;
+        });
+
         setSavedSnapshots((prev) => {
+          let changed = false;
           const next = new Map(prev);
           for (const rNote of remoteNotes) {
             if (!dirtySet.has(rNote.id)) {
-              next.set(rNote.id, serializeNoteForDiff(rNote));
+              const snap = serializeNoteForDiff(rNote);
+              if (prev.get(rNote.id) !== snap) {
+                next.set(rNote.id, snap);
+                changed = true;
+              }
             }
           }
-          return next;
+          return changed ? next : prev;
         });
 
         // Clean up tabs for notes deleted on another device
         const mergedIds = new Set(merged.map((n) => n.id));
-        setOpenTabIds((prev) => prev.filter((id) => mergedIds.has(id)));
+        setOpenTabIds((prev) => {
+          const next = prev.filter((id) => mergedIds.has(id));
+          return next.length === prev.length ? prev : next;
+        });
         setActiveNoteId((cur) => (cur && mergedIds.has(cur) ? cur : merged[0]?.id ?? null));
         setSplitNoteId((cur) => (cur && mergedIds.has(cur) ? cur : null));
 

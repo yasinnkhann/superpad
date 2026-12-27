@@ -368,30 +368,43 @@ export default function ScannerModal({
     [highlightTerms, caseSensitive]
   );
 
+  const queryKey = `${scope}\0${caseSensitive}\0${deferredAll}\0${deferredAny}\0${deferredExclude}`;
+  const prevQueryKeyRef = useRef(queryKey);
+  const savedScrollTopRef = useRef(0);
+
   const [renderState, setRenderState] = useState<{
     source: ScannerMatch[];
     limit: number;
     showAll: boolean;
   }>({ source: matches, limit: INITIAL_BATCH, showAll: false });
-  const skipNextScrollResetRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
     if (renderState.source !== matches) {
-      const preserveScroll = skipNextScrollResetRef.current;
-      skipNextScrollResetRef.current = false;
-      if (!preserveScroll && resultsRef.current) {
-        resultsRef.current.scrollTop = 0;
-      }
-      setRenderState((prev) =>
-        preserveScroll
-          ? {
-              source: matches,
-              limit: Math.max(INITIAL_BATCH, Math.min(prev.limit, matches.length)),
-              showAll: prev.showAll,
+      const queryChanged = prevQueryKeyRef.current !== queryKey;
+      prevQueryKeyRef.current = queryKey;
+
+      if (queryChanged) {
+        savedScrollTopRef.current = 0;
+        if (resultsRef.current) {
+          resultsRef.current.scrollTop = 0;
+        }
+        setRenderState({ source: matches, limit: INITIAL_BATCH, showAll: false });
+      } else {
+        setRenderState((prev) => ({
+          source: matches,
+          limit: Math.max(INITIAL_BATCH, Math.min(prev.limit, matches.length)),
+          showAll: prev.showAll,
+        }));
+        const targetScroll = savedScrollTopRef.current;
+        if (targetScroll > 0) {
+          requestAnimationFrame(() => {
+            if (resultsRef.current && resultsRef.current.scrollTop === 0) {
+              resultsRef.current.scrollTop = targetScroll;
             }
-          : { source: matches, limit: INITIAL_BATCH, showAll: false }
-      );
+          });
+        }
+      }
       return;
     }
     const target = renderState.showAll
@@ -407,7 +420,7 @@ export default function ScannerModal({
       );
     });
     return () => cancelAnimationFrame(frameId);
-  }, [open, matches, renderState]);
+  }, [open, matches, queryKey, renderState]);
 
   const handleCopy = useCallback(async (key: string, text: string) => {
     try {
@@ -466,14 +479,12 @@ export default function ScannerModal({
       }
       setSavingEdit(true);
       setEditError("");
-      skipNextScrollResetRef.current = true;
       const res = await onUpdateMatch(match, trimmed.length > 0 ? trimmed : null);
       setSavingEdit(false);
       if (res.ok) {
         setEditingKey(null);
         setConfirmDelete(false);
       } else {
-        skipNextScrollResetRef.current = false;
         setEditError(res.error || "Could not update block.");
       }
     },
@@ -485,14 +496,12 @@ export default function ScannerModal({
       if (!onUpdateMatch || savingEdit) return;
       setSavingEdit(true);
       setEditError("");
-      skipNextScrollResetRef.current = true;
       const res = await onUpdateMatch(match, null);
       setSavingEdit(false);
       if (res.ok) {
         setEditingKey(null);
         setConfirmDelete(false);
       } else {
-        skipNextScrollResetRef.current = false;
         setEditError(res.error || "Could not delete block.");
       }
     },
@@ -724,7 +733,14 @@ export default function ScannerModal({
         </div>
 
         {/* Results */}
-        <div ref={resultsRef} className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#0b0e14]">
+        <div
+          ref={resultsRef}
+          data-testid="scanner-results"
+          onScroll={(e) => {
+            savedScrollTopRef.current = e.currentTarget.scrollTop;
+          }}
+          className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#0b0e14]"
+        >
           {!hasCriteria ? (
             <div className="h-full flex flex-col items-center justify-center text-center text-[#6e7681] space-y-2 py-12">
               <Search className="w-8 h-8 opacity-30" />

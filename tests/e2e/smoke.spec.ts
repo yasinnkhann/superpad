@@ -87,6 +87,28 @@ test("core workspace flows: sidebar pins, Cmd+F selection & toggle, >250 scanner
   await page.getByRole("button", { name: "Copy All" }).click();
   await expect(page.getByText("Copied All")).toBeVisible();
 
+  // Scroll midway through scanner results, advance clock >15s, trigger window focus sync, and verify scroll position is preserved
+  const scannerResults = page.getByTestId("scanner-results");
+  await scannerResults.evaluate((el) => {
+    el.scrollTop = 1400;
+  });
+  await expect
+    .poll(() => scannerResults.evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(1000);
+
+  await page.evaluate(() => {
+    const realNow = Date.now;
+    Date.now = () => realNow() + 30_000;
+    window.dispatchEvent(new Event("focus"));
+    setTimeout(() => {
+      Date.now = realNow;
+    }, 500);
+  });
+  await page.waitForTimeout(300);
+  await expect
+    .poll(() => scannerResults.evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(1000);
+
   // In-place edit inside Scanner updates the card, underlying note, and persists
   await page.getByRole("button", { name: "Edit" }).nth(1).click();
   const cardTextarea = page.locator("textarea").first();
