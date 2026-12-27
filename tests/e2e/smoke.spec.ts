@@ -109,14 +109,35 @@ test("core workspace flows: sidebar pins, Cmd+F selection & toggle, >250 scanner
     .poll(() => scannerResults.evaluate((el) => el.scrollTop))
     .toBeGreaterThan(1000);
 
-  // In-place edit inside Scanner updates the card, underlying note, and persists
+  // In-place edit inside Scanner: drag-out to backdrop, clicking backdrop while editing, and Escape must NOT close the popup
   await page.getByRole("button", { name: "Edit" }).nth(1).click();
   const cardTextarea = page.locator("textarea").first();
   await expect(cardTextarea).toBeVisible();
+
+  const taBox = await cardTextarea.boundingBox();
+  if (taBox) {
+    await page.mouse.move(taBox.x + 20, taBox.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(5, 5);
+    await page.mouse.up();
+  }
+  await page.mouse.click(5, 5);
+  await expect(page.getByText("Boolean Block Scanner")).toBeVisible();
+  await expect(cardTextarea).toBeVisible();
+
+  // Escape inside textarea cancels only the card edit and keeps scanner open
+  await cardTextarea.press("Escape");
+  await expect(cardTextarea).toBeHidden();
+  await expect(page.getByText("Boolean Block Scanner")).toBeVisible();
+
+  // Re-open edit and save via Cmd/Ctrl+S
+  await page.getByRole("button", { name: "Edit" }).nth(1).click();
+  await expect(cardTextarea).toBeVisible();
   await cardTextarea.fill("alpha block-2 edited-in-place\nhttps://example.com/2");
-  await page.getByRole("button", { name: "Save", exact: true }).first().click();
+  await cardTextarea.press(`${MOD}+s`);
   await expect(page.getByText('Saved block in "items.txt"')).toBeVisible();
   await expect(page.getByText("edited-in-place").first()).toBeVisible();
+  await expect(page.getByText("Boolean Block Scanner")).toBeVisible();
 
   // In-place delete removes the entry cleanly
   await page.getByRole("button", { name: "Edit" }).nth(2).click();

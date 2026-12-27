@@ -151,8 +151,15 @@ const ScannerMatchCard = memo(function ScannerMatchCard({
             onChange={(e) => onDraftChange(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Escape") {
+                e.preventDefault();
                 e.stopPropagation();
+                e.nativeEvent.stopImmediatePropagation();
                 if (!busy) onCancelEdit();
+              } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                e.preventDefault();
+                e.stopPropagation();
+                e.nativeEvent.stopImmediatePropagation();
+                if (!busy) onSaveEdit(match);
               } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                 e.preventDefault();
                 if (!busy) onSaveEdit(match);
@@ -529,12 +536,16 @@ export default function ScannerModal({
 
   return (
     <div
+      data-testid="scanner-backdrop"
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !editingKey && !savingEdit) {
+          onClose();
+        }
+      }}
     >
       <div
         className="w-full max-w-3xl h-[85vh] max-h-[760px] rounded-xl bg-[#131820] border border-[#30363d] shadow-2xl shadow-black/70 flex flex-col overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-b border-[#262e3a] bg-[#161b22]">

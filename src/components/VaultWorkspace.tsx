@@ -1518,7 +1518,7 @@ export default function VaultWorkspace() {
   };
 
   // Scanner Jump-to-Match (opens note tab if needed & highlights exact offset range)
-  const handleJumpToScannerMatch = (match: ScannerMatch) => {
+  const handleJumpToScannerMatch = useCallback((match: ScannerMatch) => {
     setOpenTabIds((prev) => (prev.includes(match.noteId) ? prev : [...prev, match.noteId]));
     setActiveNoteId(match.noteId);
     setFocusedPane("primary");
@@ -1527,7 +1527,9 @@ export default function VaultWorkspace() {
         primaryEditorRef.current?.jumpToRange(match.startOffset, match.endOffset);
       });
     });
-  };
+  }, []);
+
+  const handleCloseScanner = useCallback(() => setScannerOpen(false), []);
 
   // In-place Edit or Delete of a scanned paragraph block
   const handleUpdateScannerMatch = useCallback(
@@ -3303,7 +3305,7 @@ export default function VaultWorkspace() {
             if (created) showToast(`Created "${title}" with search results`, "success");
           });
         }}
-        onClose={() => setScannerOpen(false)}
+        onClose={handleCloseScanner}
       />
 
       {/* Activity History & Per-Note Revision Drawer */}
